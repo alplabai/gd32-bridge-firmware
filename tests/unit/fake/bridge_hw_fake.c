@@ -61,6 +61,117 @@ static int forced(bridge_hw_fake_fn_t fn, int *out)
 	return 0;
 }
 
+/* ---- v0.15 link hardware / BEGIN2 / READ2 / ATTN -------------------------- */
+
+static int      s_attn_supported;
+static int      s_stream2_supported;
+static int      s_debugger_attached;
+static int      s_attn_on;
+static int      s_attn_streams_on;
+static uint32_t s_attn_streams_off_calls;
+static uint32_t s_attn_enable_calls;
+static uint32_t s_attn_quiesce_calls;
+static uint32_t s_attn_ev_set[FAKE_STREAM_COUNT];
+static uint32_t s_attn_ev_clear[FAKE_STREAM_COUNT];
+
+static bridge_hw_adc_stream2_info_t s_begin2_info;
+static struct {
+	uint8_t  stream_id;
+	uint8_t  channel;
+	uint32_t sample_rate_hz;
+	uint16_t watermark;
+} s_begin2_last;
+
+static struct {
+	uint32_t first_index;
+	uint32_t dropped;
+	uint8_t  got;
+	uint16_t codes[255];
+	int      unclamped;
+	uint8_t  last_max_samples;
+} s_read2;
+
+void bridge_hw_fake_set_link_hw(int attn_supported, int stream2_supported)
+{
+	s_attn_supported    = attn_supported;
+	s_stream2_supported = stream2_supported;
+}
+
+void bridge_hw_fake_set_debugger_attached(int attached)
+{
+	s_debugger_attached = attached;
+}
+
+int bridge_hw_fake_attn_streams_enabled(void)
+{
+	return s_attn_streams_on;
+}
+
+uint32_t bridge_hw_fake_attn_streams_off_calls(void)
+{
+	return s_attn_streams_off_calls;
+}
+
+int bridge_hw_fake_attn_enabled(void)
+{
+	return s_attn_on;
+}
+
+uint32_t bridge_hw_fake_attn_enable_calls(void)
+{
+	return s_attn_enable_calls;
+}
+
+uint32_t bridge_hw_fake_attn_quiesce_calls(void)
+{
+	return s_attn_quiesce_calls;
+}
+
+uint32_t bridge_hw_fake_attn_event_set_calls(uint8_t stream_id)
+{
+	return s_attn_ev_set[stream_id % FAKE_STREAM_COUNT];
+}
+
+uint32_t bridge_hw_fake_attn_event_clear_calls(uint8_t stream_id)
+{
+	return s_attn_ev_clear[stream_id % FAKE_STREAM_COUNT];
+}
+
+void bridge_hw_fake_begin2_set_info(const bridge_hw_adc_stream2_info_t *info)
+{
+	s_begin2_info = *info;
+}
+
+void bridge_hw_fake_begin2_get_last(uint8_t  *stream_id,
+                                    uint8_t  *channel,
+                                    uint32_t *sample_rate_hz,
+                                    uint16_t *watermark)
+{
+	if (stream_id) *stream_id = s_begin2_last.stream_id;
+	if (channel) *channel = s_begin2_last.channel;
+	if (sample_rate_hz) *sample_rate_hz = s_begin2_last.sample_rate_hz;
+	if (watermark) *watermark = s_begin2_last.watermark;
+}
+
+void bridge_hw_fake_read2_seed(uint32_t        first_index,
+                               uint32_t        dropped,
+                               uint8_t         got,
+                               const uint16_t *codes,
+                               int             unclamped)
+{
+	s_read2.first_index = first_index;
+	s_read2.dropped     = dropped;
+	s_read2.got         = got;
+	s_read2.unclamped   = unclamped;
+	memset(s_read2.codes, 0, sizeof(s_read2.codes));
+	if (codes != NULL) memcpy(s_read2.codes, codes, (size_t)got * sizeof(uint16_t));
+}
+
+uint8_t bridge_hw_fake_read2_last_max_samples(void)
+{
+	return s_read2.last_max_samples;
+}
+
 /* ---- reset-cause + DA9292 -------------------------------------------- */
 
 static uint8_t s_reset_reason;
@@ -161,9 +272,12 @@ void bridge_hw_fake_pwm_capture_seed(uint8_t ch, uint32_t period_ns, uint32_t pu
 
 /* ---- ADC single-shot ------------------------------------------------- */
 
-static uint16_t s_adc_queue[GD32_BRIDGE_FAKE_ADC_QUEUE_CAP];
-static size_t   s_adc_queue_len;
-static size_t   s_adc_queue_head;
+static bridge_hw_adc_read_done_fn s_adc_async_done;
+static uint8_t                    s_adc_async_samples;
+static unsigned                   s_adc_async_abort_count;
+static uint16_t                   s_adc_queue[GD32_BRIDGE_FAKE_ADC_QUEUE_CAP];
+static size_t                     s_adc_queue_len;
+static size_t                     s_adc_queue_head;
 
 static struct {
 	uint8_t  channel;
@@ -375,7 +489,13 @@ static struct {
 	uint8_t  mode;
 	uint32_t wake_bitmap;
 	uint32_t wake_after_ms;
+	uint8_t  flags;
 } s_power_last;
+
+uint8_t bridge_hw_fake_power_mode_last_flags(void)
+{
+	return s_power_last.flags;
+}
 
 void bridge_hw_fake_power_mode_get_last_call(uint8_t  *mode,
                                              uint32_t *wake_bitmap,
@@ -384,6 +504,93 @@ void bridge_hw_fake_power_mode_get_last_call(uint8_t  *mode,
 	if (mode) *mode = s_power_last.mode;
 	if (wake_bitmap) *wake_bitmap = s_power_last.wake_bitmap;
 	if (wake_after_ms) *wake_after_ms = s_power_last.wake_after_ms;
+}
+
+/* ---- I2C3 master proxy --------------------------------------------------*/
+
+static uint16_t s_i2cm_khz;
+static struct {
+	uint8_t tag, addr7, wlen, rlen;
+	uint8_t wdata[60];
+} s_i2cm_xfer;
+static struct {
+	uint8_t tag, result, nread;
+	uint8_t rdata[62];
+} s_i2cm_res;
+static bool s_i2cm_busy;
+
+uint16_t bridge_hw_fake_i2cm_last_config_khz(void)
+{
+	return s_i2cm_khz;
+}
+
+void bridge_hw_fake_i2cm_last_xfer(uint8_t *tag,
+                                   uint8_t *addr7,
+                                   uint8_t *wdata,
+                                   uint8_t *wlen,
+                                   uint8_t *rlen)
+{
+	*tag   = s_i2cm_xfer.tag;
+	*addr7 = s_i2cm_xfer.addr7;
+	*wlen  = s_i2cm_xfer.wlen;
+	*rlen  = s_i2cm_xfer.rlen;
+	memcpy(wdata, s_i2cm_xfer.wdata, sizeof(s_i2cm_xfer.wdata));
+}
+
+void bridge_hw_fake_i2cm_set_result(uint8_t        tag,
+                                    uint8_t        result,
+                                    const uint8_t *rdata,
+                                    uint8_t        nread)
+{
+	s_i2cm_res.tag    = tag;
+	s_i2cm_res.result = result;
+	s_i2cm_res.nread  = nread;
+	if (nread != 0u) memcpy(s_i2cm_res.rdata, rdata, nread);
+}
+
+void bridge_hw_fake_i2cm_set_busy(bool busy)
+{
+	s_i2cm_busy = busy;
+}
+
+int bridge_hw_i2cm_config(uint16_t bus_khz)
+{
+	int rv = 0;
+	if (forced(FAKE_FN_I2CM_CONFIG, &rv)) return rv;
+	s_i2cm_khz = bus_khz;
+	return BRIDGE_HW_OK;
+}
+
+int bridge_hw_i2cm_xfer(uint8_t        tag,
+                        uint8_t        addr7,
+                        const uint8_t *wdata,
+                        uint8_t        wlen,
+                        uint8_t        rlen)
+{
+	int rv = 0;
+	if (forced(FAKE_FN_I2CM_XFER, &rv)) return rv;
+	s_i2cm_xfer.tag   = tag;
+	s_i2cm_xfer.addr7 = addr7;
+	s_i2cm_xfer.wlen  = wlen;
+	s_i2cm_xfer.rlen  = rlen;
+	if (wlen != 0u) memcpy(s_i2cm_xfer.wdata, wdata, wlen);
+	return BRIDGE_HW_OK;
+}
+
+int bridge_hw_i2cm_result(uint8_t *tag, uint8_t *result, uint8_t *nread, uint8_t *rdata)
+{
+	int rv = 0;
+	if (forced(FAKE_FN_I2CM_RESULT, &rv)) return rv;
+	*tag    = s_i2cm_res.tag;
+	*result = s_i2cm_res.result;
+	*nread  = s_i2cm_res.nread;
+	memcpy(rdata, s_i2cm_res.rdata, s_i2cm_res.nread);
+	return BRIDGE_HW_OK;
+}
+
+bool bridge_hw_i2cm_busy(void)
+{
+	return s_i2cm_busy;
 }
 
 /* ---- DSP chain-open id --------------------------------------------------*/
@@ -432,6 +639,10 @@ void bridge_hw_fake_reset(void)
 {
 	memset(s_force_rv, 0, sizeof(s_force_rv));
 	memset(s_call_count, 0, sizeof(s_call_count));
+	s_i2cm_khz = 0u;
+	memset(&s_i2cm_xfer, 0, sizeof(s_i2cm_xfer));
+	memset(&s_i2cm_res, 0, sizeof(s_i2cm_res));
+	s_i2cm_busy         = false;
 	s_call_hook_fn      = FAKE_FN_GPIO_READ;
 	s_call_hook         = NULL;
 	s_call_hook_context = NULL;
@@ -453,12 +664,30 @@ void bridge_hw_fake_reset(void)
 		s_pwm_timer_period_ns[g] = FAKE_PWM_BOOT_PERIOD_NS;
 	}
 
-	s_adc_queue_len  = 0u;
-	s_adc_queue_head = 0u;
+	s_adc_async_done        = NULL;
+	s_adc_async_samples     = 0u;
+	s_adc_async_abort_count = 0u;
+	s_adc_queue_len         = 0u;
+	s_adc_queue_head        = 0u;
 	memset(&s_adc_last_configure, 0, sizeof(s_adc_last_configure));
 
 	memset(s_stream, 0, sizeof(s_stream));
 	memset(s_spectrum, 0, sizeof(s_spectrum));
+
+	/* Looks like the gd32 backend unless a test says otherwise. */
+	s_attn_supported         = 1;
+	s_stream2_supported      = 1;
+	s_debugger_attached      = 0;
+	s_attn_on                = 0;
+	s_attn_streams_on        = 0;
+	s_attn_streams_off_calls = 0u;
+	s_attn_enable_calls      = 0u;
+	s_attn_quiesce_calls     = 0u;
+	memset(s_attn_ev_set, 0, sizeof(s_attn_ev_set));
+	memset(s_attn_ev_clear, 0, sizeof(s_attn_ev_clear));
+	memset(&s_begin2_info, 0, sizeof(s_begin2_info));
+	memset(&s_begin2_last, 0, sizeof(s_begin2_last));
+	memset(&s_read2, 0, sizeof(s_read2));
 
 	s_trng_seed = 0u;
 
@@ -552,6 +781,49 @@ int bridge_hw_adc_read(uint8_t channel, uint8_t samples, uint16_t *mv)
 	return BRIDGE_HW_OK;
 }
 
+/* Asynchronous burst: arming records the callback; the test plays the DMA
+ * interrupt by calling bridge_hw_fake_adc_read_complete(). */
+
+int bridge_hw_adc_read_start(uint8_t channel, uint8_t samples, bridge_hw_adc_read_done_fn done)
+{
+	(void)channel;
+	int rv = 0;
+	if (forced(FAKE_FN_ADC_READ, &rv)) return rv;
+	if (s_adc_async_done != NULL) return BRIDGE_HW_ERR_BUSY;
+	s_adc_async_done    = done;
+	s_adc_async_samples = samples;
+	return BRIDGE_HW_OK;
+}
+
+void bridge_hw_adc_read_abort(bridge_hw_adc_read_done_fn done)
+{
+	if (s_adc_async_done == NULL || s_adc_async_done != done) return;
+	s_adc_async_done = NULL;
+	s_adc_async_abort_count++;
+}
+
+bool bridge_hw_fake_adc_async_inflight(void)
+{
+	return s_adc_async_done != NULL;
+}
+
+unsigned bridge_hw_fake_adc_async_abort_count(void)
+{
+	return s_adc_async_abort_count;
+}
+
+void bridge_hw_fake_adc_async_complete(int rv)
+{
+	bridge_hw_adc_read_done_fn done = s_adc_async_done;
+	uint16_t                   mv[BRIDGE_HW_ADC_READ_MAX_SAMPLES];
+	if (done == NULL) return;
+	s_adc_async_done = NULL;
+	for (uint8_t i = 0; i < s_adc_async_samples; i++) {
+		mv[i] = adc_queue_pop_or_zero();
+	}
+	done(rv, mv, s_adc_async_samples);
+}
+
 int bridge_hw_adc_configure(uint8_t  channel,
                             uint16_t oversample_ratio,
                             uint16_t sample_cycles,
@@ -600,6 +872,46 @@ int bridge_hw_adc_stream_read(uint8_t   stream_id,
 	for (uint8_t i = 0; i < got; i++) {
 		const uint16_t v = stream_pop_or_zero(s);
 		if (mv) mv[i] = v;
+	}
+	return BRIDGE_HW_OK;
+}
+
+int bridge_hw_adc_stream_begin2(uint8_t                       stream_id,
+                                uint8_t                       channel,
+                                uint32_t                      sample_rate_hz,
+                                uint16_t                      watermark,
+                                bridge_hw_adc_stream2_info_t *info)
+{
+	int rv = 0;
+	if (forced(FAKE_FN_ADC_STREAM_BEGIN2, &rv)) return rv;
+	s_begin2_last.stream_id      = stream_id;
+	s_begin2_last.channel        = channel;
+	s_begin2_last.sample_rate_hz = sample_rate_hz;
+	s_begin2_last.watermark      = watermark;
+	if (info != NULL) *info = s_begin2_info;
+	return BRIDGE_HW_OK;
+}
+
+int bridge_hw_adc_stream_read2(uint8_t   stream_id,
+                               uint8_t   max_samples,
+                               uint32_t *first_index,
+                               uint32_t *dropped,
+                               uint8_t  *got,
+                               uint8_t  *codes_le)
+{
+	(void)stream_id;
+	int rv = 0;
+	if (forced(FAKE_FN_ADC_STREAM_READ2, &rv)) return rv;
+	s_read2.last_max_samples = max_samples;
+	uint8_t g                = s_read2.got;
+	if (!s_read2.unclamped && g > max_samples) g = max_samples;
+	if (first_index) *first_index = s_read2.first_index;
+	if (dropped) *dropped = s_read2.dropped;
+	if (got) *got = g;
+	for (uint8_t i = 0; i < g && codes_le != NULL; i++) {
+		const uint16_t v      = s_read2.codes[i];
+		codes_le[2u * i]      = (uint8_t)(v & 0xFFu);
+		codes_le[2u * i + 1u] = (uint8_t)(v >> 8);
 	}
 	return BRIDGE_HW_OK;
 }
@@ -778,13 +1090,17 @@ int bridge_hw_timer_sync(uint8_t master, uint8_t slave, uint8_t mode)
 	return BRIDGE_HW_OK;
 }
 
-int bridge_hw_power_mode_set(uint8_t mode, uint32_t wake_bitmap, uint32_t wake_after_ms)
+int bridge_hw_power_mode_set(uint8_t  mode,
+                             uint32_t wake_bitmap,
+                             uint32_t wake_after_ms,
+                             uint8_t  flags)
 {
 	int rv = 0;
 	if (forced(FAKE_FN_POWER_MODE_SET, &rv)) return rv;
 	s_power_last.mode          = mode;
 	s_power_last.wake_bitmap   = wake_bitmap;
 	s_power_last.wake_after_ms = wake_after_ms;
+	s_power_last.flags         = flags;
 	return BRIDGE_HW_OK;
 }
 
@@ -829,4 +1145,52 @@ int bridge_hw_adc_dsp_chain_bind(uint8_t chain_id, uint8_t stream_id)
 	int rv = 0;
 	if (forced(FAKE_FN_ADC_DSP_CHAIN_BIND, &rv)) return rv;
 	return BRIDGE_HW_OK;
+}
+
+/* v0.15 link-feature hardware. */
+bool bridge_hw_attn_supported(void)
+{
+	return s_attn_supported != 0;
+}
+
+bool bridge_hw_adc_stream2_supported(void)
+{
+	return s_stream2_supported != 0;
+}
+
+bool bridge_hw_debugger_attached(void)
+{
+	return s_debugger_attached != 0;
+}
+
+int bridge_hw_attn_enable(bool enable)
+{
+	s_attn_enable_calls++;
+	int rv = 0;
+	if (forced(FAKE_FN_ATTN_ENABLE, &rv)) return rv;
+	s_attn_on = enable ? 1 : 0;
+	return BRIDGE_HW_OK;
+}
+
+void bridge_hw_attn_event_set(uint8_t stream_id)
+{
+	s_attn_ev_set[stream_id % FAKE_STREAM_COUNT]++;
+}
+
+void bridge_hw_attn_streams_enable(bool enable)
+{
+	s_attn_streams_on = enable ? 1 : 0;
+	if (!enable) {
+		s_attn_streams_off_calls++;
+	}
+}
+
+void bridge_hw_attn_event_clear(uint8_t stream_id)
+{
+	s_attn_ev_clear[stream_id % FAKE_STREAM_COUNT]++;
+}
+
+void bridge_hw_attn_quiesce(void)
+{
+	s_attn_quiesce_calls++;
 }

@@ -217,29 +217,35 @@ void bridge_hw_init(void)
 {
 	/* --- Stack costing + MSPLIM limit (gh#146) -----------------------
 	 *
-	 * THE COSTING (measured, not asserted): a full -Os build of the
-	 * gd32 backend with -fstack-usage (real vendor tree,
+	 * THE COSTING (measured, not asserted; v0.15 numbers): a full -Os
+	 * build of the gd32 backend with -fstack-usage (real vendor tree,
 	 * BRIDGE_OTA_PARTITIONED on) reports the worst single frame in the
-	 * firmware's own TUs at 248 bytes (adc_stream.c's FAC decode: the
-	 * int16 taps[BRIDGE_DSP_MAX_FIR_TAPS] + float fv[] pair, #132's
-	 * bounded stack), then 120 (transport_i2c), then a band of 88-104
-	 * (protocol dispatch frames, adc_stream, tmu, gpio).  The deepest
-	 * executable chains:
+	 * firmware's own TUs at 360 bytes (adc_stream.c's adc_dsp_fac_config:
+	 * the FAC decode's int16 taps[] + float fv[] pair, #132's bounded
+	 * stack), then 208 (ota_boot_init, base level once), 192 (meta_commit),
+	 * 128 (i2c_slave_write_end, adc_stream_begin_common), 112 (ota_dispatch,
+	 * bridge_hw_dsp_pump, handle_adc_spectrum_read) and a band of 88-104
+	 * (protocol_dispatch_inner 88 -- entered TWICE under a BATCH --,
+	 * tmu_compute 104, adc_stream_read2 96).  The deepest chains:
 	 *
-	 *   CS-EXTI (prio 1) -> protocol_dispatch -> worst opcode handler
-	 *     -> adc_stream path .......... <= ~248 + 104 + 88 + frame ~700
-	 *   + nested I2C-EV (prio 2) -> protocol_dispatch -> handler ~300
-	 *   + 2 exception frames (no FPU context: 32 B each) ........ ~64
-	 *   ---------------------------------------------------- approx 1.1 K
+	 *   base-level pump (bridge_hw_dsp_pump -> adc_dsp_fac_config) .. ~500
+	 *   + DMA lap/watermark ISR (prio 3, attn event) ................. ~80
+	 *   + I2C EV (prio 2) -> dispatch -> OTA programming ............ ~650
+	 *   + CS-EXTI (prio 1) in-flight BUSY (dispatch refused) ........ ~140
+	 *   ---------------------------------------------------- approx 1.4 K
+	 *   + a fault / NMI frame on top (no FPU context: 32 B each) .. ~1.5 K
 	 *
-	 * against __stack_size = 2K: roughly 55% of the region on the
-	 * worst legal nesting, which is margin, not slack -- the ring of
-	 * #36's NMI_Handler on top costs another frame, and #132's taps[]
-	 * bound is what keeps the 248 from doubling.  Remeasure after any
-	 * change to adc_stream.c's decode (see the -fstack-usage recipe in
-	 * the commit message: cmake with -DCMAKE_C_FLAGS="-fstack-usage
-	 * -Os", then read the .su files; the bootloader image is measured
-	 * the same way against the SAME 2K).
+	 * Within the CS-EXTI chain itself: SPI OTA (EXTI 32 + cs_high 40 +
+	 * dispatch 40 + inner 88 + ota_dispatch 112 + meta_commit 192 + ...)
+	 * is ~548; BATCH -> READ2 / TMU (two inner frames + the sub handler) is
+	 * ~440; BEGIN2 (handler 64 + begin 16 + begin_common 128) ~410.
+	 *
+	 * against __stack_size = 2K: roughly 70-75% of the region on the worst
+	 * legal nesting, which is margin, not slack -- #132's taps[] bound is
+	 * what keeps the 360 from growing.  Remeasure after any change to
+	 * adc_stream.c's decode or the dispatcher (cmake with
+	 * -DCMAKE_C_FLAGS="-fstack-usage -Os", then read the .su files; the
+	 * bootloader image is measured the same way against the SAME 2K).
 	 *
 	 * The limit is enforced, not just measured: MSPLIM (ARMv8-M,
 	 * ARMv8-M ARM B3.1) turns any excursion below _stack_limit into a
@@ -376,6 +382,8 @@ void bridge_hw_init(void)
      * re-enables it harmlessly for the rest of port C's pads. */
 	rcu_periph_clock_enable(RCU_GPIOC);
 	se_reset_init();
+	/* I2C3 proxy: state machine only; PC8/PC9 stay parked until CONFIG. */
+	bridge_hw_i2cm_init();
 
 	/* #127: sample the clock the vendor's SystemInit() ACTUALLY left
      * running, before anything derived from it is programmed.  Until this
@@ -482,7 +490,11 @@ void bridge_hw_init(void)
 	/* Pad map parking (gh#66): leave every entry in `gpio_pad_map`
 	 * at its CTLy = 0b11 ANALOG reset state -- input buffer and both
 	 * pull resistors disabled (UM Rev1.2 p.270 §7.3.7), which is what
-	 * all twenty-one pads already reset to (p.275).  The old INPUT +
+	 * twenty-two of the twenty-three pads already reset to (p.275);
+	 * PB4 (bit 21) is parked explicitly below because on GD32 parts
+	 * it is believed to reset as the JTAG NJTRST pin (AF + pull-up), not
+	 * analog (unverified, see the TODO at the PB4 park below).
+	 * The old INPUT +
 	 * PULL_UP park sank 1.8 V / 40 kΩ = 45 µA per pad continuously
 	 * from boot into every pad a carrier holds LOW (Datasheet
 	 * Rev2.0 p.128 Table 4-28: RPU = 40 kΩ, "value guaranteed by
@@ -516,6 +528,18 @@ void bridge_hw_init(void)
 	for (size_t i = 0; i < GPIO_PAD_MAP_COUNT; ++i) {
 		gpio_is_output[i] = false;
 	}
+
+	/* PB4 (bit 21, E1M IO15): believed not analog at reset -- JTAG
+	 * NJTRST with an internal pull-up.  Park it analog / no pull so it
+	 * is a plain high-Z pad like the rest (the carrier's own pull owns
+	 * the level) and the JTAG reset function is off.  Debug here is
+	 * SWD only (PA13/PA14), which this does not touch.
+	 * TODO(unverified): the PB4 reset AF / pull-up state and the
+	 * SWD-only pin claim have no UM/datasheet page cited yet.  Cite the
+	 * GD32G5x3 UM GPIOB CTL/PUD reset value + the datasheet pin-definition
+	 * row, or confirm on the bench by reading GPIOB CTL/PUD before and
+	 * after init over SWD. */
+	gpio_mode_set(GPIOB, GPIO_MODE_ANALOG, GPIO_PUPD_NONE, GPIO_PIN_4);
 
 	/* Murata LBEE5HY2FY-922 Wi-Fi/BT REG_ON lines (bits 18/19): boot
      * OUTPUT driven LOW = module OFF.  Power policy belongs to the
@@ -556,6 +580,20 @@ void bridge_hw_init(void)
 	              GPIO_PUPD_NONE,
 	              gpio_pad_map[GPIO_PAD_CAN_STBY].pin);
 	gpio_is_output[GPIO_PAD_CAN_STBY] = true;
+
+	/* CAM_EN_LDO0..3 (bits 23..26): camera LDO enables, boot OUTPUT
+	 * driven LOW = LDOs off.  Same posture as BT/WL_REG_ON above: the
+	 * HOST turns a rail on with CMD_GPIO_WRITE, this firmware never
+	 * does.  Output-only: gpio_is_output[i] is set, so a read never
+	 * demotes the pad to INPUT and reports the measured level. */
+	for (size_t i = GPIO_PAD_CAM_EN_LDO0; i <= GPIO_PAD_CAM_EN_LDO3; ++i) {
+		gpio_bit_reset(gpio_pad_map[i].periph, gpio_pad_map[i].pin);
+		gpio_output_options_set(
+		    gpio_pad_map[i].periph, GPIO_OTYPE_PP, GPIO_OSPEED_12MHZ, gpio_pad_map[i].pin);
+		gpio_mode_set(
+		    gpio_pad_map[i].periph, GPIO_MODE_OUTPUT, GPIO_PUPD_NONE, gpio_pad_map[i].pin);
+		gpio_is_output[i] = true;
+	}
 
 	/* Opt-in persistent boot config (src/boot_config.h, alp-sdk #2697): with
 	 * BOOT_CONFIG_FLAG_SDMUX_EN_HIGH set by the host, drive PD11 (E1M IO29
@@ -788,13 +826,16 @@ void bridge_hw_init(void)
 	}
 }
 
-/* Periodic tick handler (gh#54): empty by design.  Its entire job is
+/* Periodic tick handler (gh#54): its job is
  * to retire the main loop's __WFI() so bridge_hw_tick() runs.  The
  * watchdog is NEVER fed from here: a wedged main loop would otherwise
  * keep being fed by a healthy tick interrupt.  Strong definition
- * overrides the weak Default_Handler alias in the vendor startup. */
+ * overrides the weak Default_Handler alias in the vendor startup.  The one
+ * thing it does besides waking the loop is bump a counter (adc_burst_systick),
+ * the burst watchdog's second clock. */
 void SysTick_Handler(void)
 {
+	adc_burst_systick(); /* second clock for the ADC_READ burst watchdog */
 }
 
 /* Called at base level after every main-loop wake.  This backend uses the
@@ -849,13 +890,16 @@ extern void ota_confirm_tick(void);
  *     221184 B / 216 MHz ~= 66 ms (172 ms if built -O0);
  *   - ota_erase_tick(): one 2 KB region = 20 ms single-bank, 40 ms
  *     dual-bank (tERASE max 20 ms/page, Datasheet p.126);
+ *   - bridge_hw_i2cm_tick(): one I2C3 proxy job, polled at base level,
+ *     bounded by I2CM_JOB_DEADLINE_MS = 20 ms (hal/gd32/i2cm.c) plus at most
+ *     one ~100 us bus recovery (SCL-low hardware timeout 10 ms inside it);
  *   - COMMIT: CRC + one metadata page erase/program ~ 66 + 21 ms;
  *   - ADC calibrate wedged: ~200000 iterations (adc.c) ~ 63 ms at
  *     314.8 ns/iter (hal/fmc_ota.c derivation), plus the ~400000
  *     iteration EOC bound ~ 126 ms;
  *   - OTA_FMC_ERASE_TIMEOUT_ITERS (2.2 M) on a WEDGED FMC: 204 ms -Os /
  *     693 ms -O0 -- that case is meant to end in a reset.
- * Worst legitimate sum ~ 190 ms ISR + 40 ms erase step + pumps, under
+ * Worst legitimate sum ~ 190 ms ISR + 40 ms erase step + 20 ms I2C3 job + pumps, under
  * half the 445 ms minimum window.
  *
  * Warm resets: like an IWDG, a started FWDGT is only stopped by a
@@ -927,15 +971,28 @@ extern bool ota_trial_unconfirmed(void);
  * the link out almost continuously.  A SET queued before a BEGIN therefore
  * sleeps (paced) while the walk runs; boot_config_tick() follows
  * ota_erase_tick() in the same tick that clears the walk, so it commits then
- * with no extra wake.  A new SET cannot be queued during a walk (BUSY). */
+ * with no extra wake.  A new SET cannot be queued during a walk (BUSY).
+ *
+ * A queued I2C3 proxy job (CMD_I2CM_XFER) is also pending work: its XFER ISR
+ * can land after bridge_hw_i2cm_tick() ran in the current pass, and without
+ * this the loop would WFI until the next unrelated interrupt.  The job runs
+ * to completion inside one tick, so this never spins. */
 bool bridge_hw_work_pending(void)
 {
-	return boot_config_pending(NULL) && !ota_erase_active();
+	return (boot_config_pending(NULL) && !ota_erase_active()) || bridge_hw_i2cm_busy();
 }
 
 void bridge_hw_tick(void)
 {
+	/* The I2C proxy job runs first: a queued job starts at the top of the
+	 * next pass, not behind the vref / DSP / OTA-erase steps (it touches
+	 * only I2C2 / PC8 / PC9, independent of them).  The XFER ISR itself
+	 * retires the main loop's __WFI(), so the start latency is just the
+	 * remainder of a pass already in progress (OTA erase step <= 40 ms,
+	 * see protocol.h CMD_I2CM_XFER), not a 50 ms tick period. */
+	bridge_hw_i2cm_tick();
 	bridge_hw_dsp_pump();
+	adc_burst_tick(); /* before vref_late_tick: frees a stuck burst's ADC0 claim first */
 	vref_late_tick();
 	ota_erase_tick();
 	boot_config_tick(); /* queued CMD_BOOT_CONFIG SET: flash write at base level only */
