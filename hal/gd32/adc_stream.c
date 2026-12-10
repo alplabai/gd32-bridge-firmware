@@ -32,6 +32,12 @@ _Static_assert(BRIDGE_ADC_STREAM_COUNT == GD32_BRIDGE_ADC_STREAM_COUNT,
 /* Stream slots; layout + sizing doc in gd32_common.h. */
 adc_stream_state_t adc_streams[BRIDGE_ADC_STREAM_COUNT];
 
+/* The clock switch (clock_hw.c) asks under this name. */
+bool adc_stream_any_active(void)
+{
+	return bridge_adc_streams_active();
+}
+
 bool bridge_adc_streams_active(void)
 {
 	for (uint8_t i = 0u; i < BRIDGE_ADC_STREAM_COUNT; ++i) {
@@ -481,8 +487,9 @@ static int adc_stream_begin_common(uint8_t                       stream_id,
 	bridge_rcu_periph_clock_enable((stream_id == 0u) ? RCU_TIMER5 : RCU_TIMER6);
 	timer_deinit(s->pace_timer);
 	/* adc_stream2_pace(): 1 MHz tick (period 10..62500) at >= 16 Hz, else a
-	 * 10 kHz tick (period 667..10000). */
-	const uint32_t         psc = (BRIDGE_ADC_PACE_CLK_HZ / tick_hz) - 1u;
+	 * 10 kHz tick (period 667..10000).  The prescaler follows the live core
+	 * clock (an HXTAL PLL tuple can sit at 215.04 MHz, see clock_source.h). */
+	const uint32_t         psc = bridge_timer_prescaler(tick_hz);
 	timer_parameter_struct tp;
 	timer_struct_para_init(&tp);
 	tp.prescaler = (uint16_t)psc;

@@ -574,6 +574,14 @@ static const IRQn_Type adc_burst_dma_irqn[ADC_BURST_COUNT]      = BRIDGE_ADC_BUR
 
 static volatile uint32_t adc_systick_count;
 
+bool adc_burst_any_running(void)
+{
+	for (unsigned i = 0u; i < ADC_BURST_COUNT; i++) {
+		if (adc_burst[i].state != ADC_BURST_IDLE) return true;
+	}
+	return false;
+}
+
 void adc_burst_systick(void)
 {
 	adc_systick_count++;

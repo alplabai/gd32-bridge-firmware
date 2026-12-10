@@ -138,6 +138,11 @@ extern void (*mock_on_settle)(void);
 extern void (*mock_on_i2c_disable)(void);
 extern uint32_t mock_i2c_enables, mock_rtc_disables, mock_rtc_flag_clears, mock_exti19_clears;
 extern uint32_t mock_seq, mock_seq_clock_restore, mock_seq_i2c_init, mock_seq_rtc_disable;
+/* The HXTAL hooks around the Deep-sleep clock (hal/gd32/clock_hw.c is not linked). */
+extern int      mock_hxtal_source, mock_hxtal_relock_ok;
+extern uint32_t mock_pre_deepsleeps, mock_relock_prepares, mock_seq_pre_deepsleep,
+    mock_seq_relock_prepare, mock_ctl_pllen_at_relock_prepare, mock_seq_deepsleep,
+    mock_relock_noops;
 extern int      mock_i2c_init_rc;
 extern uint32_t mock_i2cm_wakes; /* bridge_hw_i2cm_wake() calls (I2C3 proxy) */
 void            i2c_enable(uint32_t periph);

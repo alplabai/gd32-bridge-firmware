@@ -56,7 +56,8 @@
 
 #include "bridge_board_config.h"
 #include "gd32/bridge_critical.h"
-#include "bridge_hw.h" /* BRIDGE_HW_OK / BRIDGE_HW_ERR_RANGE */
+#include "gd32/clock_source.h" /* bridge_clock_apb1_hz() */
+#include "bridge_hw.h"         /* BRIDGE_HW_OK / BRIDGE_HW_ERR_RANGE */
 #include "gd32/fault_handlers.h"
 #include "gd32/i2c_event_priority.h"
 #include "gd32/i2c_recovery.h"
@@ -926,8 +927,9 @@ int bridge_transport_i2c_hw_init(void)
 	bridge_rcu_periph_clock_enable(BRIDGE_I2C_RCU);
 	i2c_gpio_init();
 
-	/* Named apb1_hz for the derivations below; it is the I2C KERNEL clock. */
-	const uint32_t apb1_hz = s_i2c_wake_mode ? I2C_IRC8M_HZ : rcu_clock_freq_get(CK_APB1);
+	/* Named apb1_hz for the derivations below; it is the I2C KERNEL clock:
+	 * IRC8M in wake mode, else the live APB1 clock (it moves with an HXTAL switch). */
+	const uint32_t apb1_hz = s_i2c_wake_mode ? I2C_IRC8M_HZ : bridge_clock_apb1_hz();
 	uint32_t       psc, scl_dely, sda_dely;
 	uint16_t       stretch_timeout_reload;
 	if (!bridge_i2c_timing_derive(apb1_hz, &psc, &scl_dely, &sda_dely) ||
