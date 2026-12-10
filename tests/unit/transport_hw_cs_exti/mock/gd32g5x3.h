@@ -47,7 +47,13 @@ extern uint32_t mock_dhcsr;
 #define DMA_CHCTL(d, ch) mock_dma_chctl
 #define DMA_CHXCTL_CHEN  1u
 #define SPI_STAT(p)      mock_spi_stat
+#define SPI_STAT_CRCERR  0x10u
+#define SPI_STAT_CONFERR 0x20u
 #define SPI_STAT_RXORERR 0x40u
+#define SPI_STAT_TRANS   0x80u
+#define SPI_STAT_FERR    0x100u
+#define SPI_STAT_RXLVL   0x600u  /* BITS(9,10)  */
+#define SPI_STAT_TXLVL   0x1800u /* BITS(11,12) */
 #define SPI_DATA(p)      mock_scratch
 #define I2C_CTL0(p)      mock_scratch
 #define GPIO_LOCK(p)     mock_scratch
@@ -65,6 +71,10 @@ uint32_t   spi_data_receive(uint32_t p);
 uint32_t   i2c_data_receive(uint32_t p);
 uint32_t   rcu_clock_freq_get(uint32_t c);
 
+/* The SPI peripheral reset is the one void call the fast-path cases observe:
+ * the test models it as "clears every FIFO level and the busy flag". */
+void rcu_periph_reset_enable(rcu_periph_reset_enum r);
+void rcu_periph_reset_disable(rcu_periph_reset_enum r);
 /* GPIO calls, defined in the test: the ATTN pin's drive and mode sequence is
  * the thing the ATTN cases pin, so these record rather than swallow. */
 void gpio_bit_set(uint32_t port, uint32_t pin);
@@ -113,8 +123,6 @@ extern uint32_t mock_dma_enable_calls, mock_dma_cfg_channel, mock_dma_cfg_number
 #define i2c_wakeup_from_deepsleep_enable(p)    ((void)(p))
 #define i2c_wakeup_from_deepsleep_disable(p)   ((void)(p))
 #define rcu_periph_clock_enable(...)           ((void)0)
-#define rcu_periph_reset_disable(...)          ((void)0)
-#define rcu_periph_reset_enable(...)           ((void)0)
 #define spi_data_transmit(...)                 ((void)0)
 #define spi_dma_enable(...)                    ((void)0)
 #define spi_enable(...)                        ((void)0)
@@ -126,8 +134,10 @@ extern uint32_t mock_dma_enable_calls, mock_dma_cfg_channel, mock_dma_cfg_number
 /* Vendor constants the handler/bring-up code names but never decides on. */
 #define CK_APB1                     0u
 #define DMA0                        0u
-#define DMA_CH2                     0u
-#define DMA_CH3                     0u
+#define RCU_SPI1RST                 0u
+#define RCU_I2C0RST                 0u
+#define DMA_CH2                     2u
+#define DMA_CH3                     3u
 #define DMA_INT_FLAG_ERR            0u
 #define DMA_MEMORY_INCREASE_ENABLE  0u
 #define DMA_MEMORY_TO_PERIPHERAL    0u
