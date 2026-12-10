@@ -438,14 +438,15 @@ static uint32_t s_quiet_ticks, s_pending_ticks;
  * hold IRQs masked ~20 ms per page and the switch adds up to ~23 ms of PRIMASK
  * in the same tick (same guard as dev's BOOT_CONFIG).
  * Supervised outputs must never see the ~27x period stretch of the PLL rebuild:
- * refuse while any PWM channel (output or capture) or ADC stream is active.
+ * refuse while any PWM channel (output or capture), ADC stream or ADC_READ burst
+ * is active.
  * The quadrature encoders are not listed: they count external edges with no
  * SYSCLK-derived period (only the input filter time shifts by the clock ratio),
  * are enabled at boot, and have no session to wait for. */
 static bool switch_blocked(void)
 {
-	return pwm_any_claimed() || adc_stream_any_active() || ota_session_active() ||
-	       ota_erase_active();
+	return pwm_any_claimed() || adc_stream_any_active() || adc_burst_any_running() ||
+	       ota_session_active() || ota_erase_active();
 }
 
 bool bridge_clock_try_hxtal(void)

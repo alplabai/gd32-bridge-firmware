@@ -17,6 +17,14 @@
  * calls protocol_dispatch() to compute the reply and stages the reply
  * envelope for the next transaction's DMA burst.
  *
+ * Deferred replies: a command that needs slow hardware (CMD_ADC_READ) arms it
+ * from protocol_dispatch(), which returns STATUS_DEFERRED.  The request's old
+ * staged reply is dropped, the staged-reply buffer stays EMPTY, and the
+ * hardware's completion interrupt stages the reply later (spi_deferred_reply).
+ * Until then a host read drains nothing -- the same "not ready" the host's
+ * re-read ladder already retries on -- so a CS edge during the conversion can
+ * never serve a stale or half-written reply.
+ *
  * THIS FILE is SILICON-FREE: framing, CRC, staging and the
  * protocol_dispatch() hand-off only.  The byte-level GigaDevice
  * hookups (SPI1 slave init, CS-EXTI, ISR wiring) live in the gd32
@@ -40,8 +48,19 @@ __attribute__((weak)) void bridge_transport_spi_hw_init(void)
 {
 }
 
-/* Maximum SPI envelope = SOF + (CMD or STATUS) + PAYLOAD + CRC. */
-#define SPI_MAX_FRAME_BYTES (1u + 1u + GD32_BRIDGE_MAX_PAYLOAD_BYTES + 2u)
+/* Weak default: a deferred reply has just been staged from interrupt context
+ * (outside the CS-rising path that normally arms TX).  The gd32 backend
+ * overrides this to load the TX DMA when the link is idle; the stub backend
+ * and the host tests have no DMA and keep the no-op. */
+__attribute__((weak)) void bridge_transport_spi_reply_staged(void)
+{
+}
+
+/* Maximum SPI envelope = SOF + (CMD or STATUS) + PAYLOAD + CRC, sized for
+ * the BIG_FRAME ceiling (v0.15: 256 bytes).  An un-negotiated link never
+ * sees more than 69 bytes of it -- see the >65 enforcement in
+ * decode_and_dispatch(). */
+#define SPI_MAX_FRAME_BYTES GD32_BRIDGE_SPI_MAX_FRAME_BYTES
 
 /* Receive-side staging buffer (filled byte-by-byte by the ISR). */
 static uint8_t spi_rx_buf[SPI_MAX_FRAME_BYTES];
@@ -54,6 +73,14 @@ static size_t  spi_rx_len;
 static uint8_t spi_tx_buf[SPI_MAX_FRAME_BYTES];
 static size_t  spi_tx_len;
 static size_t  spi_tx_cursor;
+
+/* The staged reply has not yet been read out by the host.  The gd32 backend
+ * copies the reply into its TX DMA buffer at stage time, so spi_tx_cursor is
+ * spent long before the host clocks a single reply byte and cannot tell
+ * "queued" from "delivered".  Set when a reply is staged; cleared when the
+ * host's reply-read transaction (all-0x00 dummy bytes) ends at CS rising.
+ * bridge_power_tick() holds a Deep-sleep / Standby entry while it is set. */
+static volatile bool spi_reply_undrained;
 
 /* Consecutive drain/empty rewinds since the last decoded request.
  * The host's re-read ladder legitimately drains the same staged
@@ -70,6 +97,22 @@ static size_t  spi_tx_cursor;
 #define SPI_DRAIN_REWIND_BOUND 12u
 static uint8_t spi_drain_streak;
 
+/* A deferred command (CMD_ADC_READ) has been armed and its reply has not been
+ * staged yet.  While set, the staged-reply buffer is EMPTY (spi_tx_len == 0):
+ * the previous command's reply was dropped when the new request decoded, so a
+ * host read that lands during the conversion drains nothing and clocks idle
+ * bytes -- the same "not ready" the host already retries on -- instead of being
+ * served a stale, CRC-valid reply for the PREVIOUS command.
+ *
+ * Context safety: the writers are the CS EXTI path (decode_and_dispatch, the
+ * drain bound) and the burst DMA-complete interrupt (spi_deferred_reply).  Both
+ * run at NVIC group priority BRIDGE_CS_IRQ_PRIO (bridge_board_config.h asserts
+ * the burst IRQ shares it), so neither can preempt the other and no critical
+ * section is needed.  The reply is built completely in spi_tx_buf, and
+ * spi_tx_len is published LAST by stage_reply, so a reader never sees a
+ * half-written envelope. */
+static bool spi_reply_pending;
+
 /* v0.7 STATUS_SEQ stamp.  A 4-bit slave-side counter advanced exactly
  * once per FRESH staged reply (this function is the single staging
  * site; the drain/rewind paths re-serve the buffer without restaging,
@@ -80,8 +123,23 @@ static uint8_t spi_drain_streak;
  * "the stamp never advanced past my previous accepted reply". */
 static uint8_t spi_seq;
 
+/* Reply payload scratch for decode_and_dispatch().  Static rather than a
+ * 252-byte stack local: the SPI path is non-reentrant (one EXTI5_9 vector at
+ * NVIC priority 1, and protocol_dispatch() refuses a nested request), so one
+ * buffer is safe, and it takes the CS-EXTI stack chain from 65 bytes of
+ * locals to none.  BATCH and READ2 write their replies directly into it. */
+static uint8_t spi_reply_scratch[GD32_BRIDGE_SPI_BIG_MAX_PAYLOAD_BYTES];
+
 static void stage_reply(uint8_t status, const uint8_t *payload, size_t payload_len)
 {
+	/* STATUS_DEFERRED is the dispatcher's internal "reply comes later" marker; it
+	 * never goes on the wire.  Staging it would hand the host a CRC-valid frame
+	 * for a command that has no reply yet. */
+	if (status == STATUS_DEFERRED) {
+		status      = STATUS_IO;
+		payload     = NULL;
+		payload_len = 0u;
+	}
 	if ((protocol_link_features(GD32_BRIDGE_LINK_SPI) & GD32_BRIDGE_LINK_FEAT_STATUS_SEQ) != 0u) {
 		spi_seq = (uint8_t)((spi_seq + 1u) & 0x0Fu);
 		status  = (uint8_t)(status | (uint8_t)(spi_seq << GD32_BRIDGE_STATUS_SEQ_SHIFT));
@@ -95,22 +153,60 @@ static void stage_reply(uint8_t status, const uint8_t *payload, size_t payload_l
 	const uint16_t crc           = crc16_ccitt_false(spi_tx_buf, crc_covered);
 	spi_tx_buf[crc_covered]      = (uint8_t)(crc & 0xFFu);
 	spi_tx_buf[crc_covered + 1u] = (uint8_t)((crc >> 8) & 0xFFu);
-	spi_tx_len                   = crc_covered + 2u;
+	spi_reply_undrained          = true;
 	spi_tx_cursor                = 0u;
 	spi_drain_streak             = 0u; /* fresh reply staged: the drain ladder restarts */
+	spi_reply_pending            = false;
+	spi_tx_len                   = crc_covered + 2u; /* publish last: the reply is whole */
+}
+
+/* Burst-complete sink (protocol_deferred_attach).  Interrupt context, see
+ * spi_reply_pending.  A completion with nothing pending is stale -- a transport
+ * error already staged STATUS_IO over the command it belonged to -- and is
+ * dropped rather than clobbering that reply. */
+static void spi_deferred_reply(gd32_bridge_status_t status, const uint8_t *payload, size_t len)
+{
+	if (!spi_reply_pending) return;
+	stage_reply((uint8_t)status, payload, len);
+	bridge_transport_spi_reply_staged();
 }
 
 /* For early-error replies that don't have a CMD context yet, fall
- * back to STATUS_IO so the host re-syncs gracefully. */
+ * back to STATUS_IO so the host re-syncs gracefully.  The error replaces the
+ * reply a still-converting deferred command was going to stage, so that command
+ * is cancelled here: otherwise its burst keeps the converter (and answers BUSY to
+ * the retry) until the watchdog, only for its completion to be dropped. */
 static void stage_error_reply(uint8_t status)
 {
+	if (spi_reply_pending) protocol_deferred_abort();
 	stage_reply(status, NULL, 0u);
+}
+
+/* Drain/empty transaction handling shared by the two "host read, no request"
+ * branches below.  Rewinds the cursor so the backend's re-drain re-arms the
+ * staged reply, bounded by SPI_DRAIN_REWIND_BOUND; past the bound the stale (or
+ * never-arriving) reply is replaced by STATUS_IO.  A pending deferred command
+ * has no reply to rewind and, past the bound, is cancelled. */
+static bool drain_rewind(void)
+{
+	if (++spi_drain_streak > SPI_DRAIN_REWIND_BOUND) {
+		stage_error_reply(STATUS_IO); /* tar-pit breaker, see above; cancels a pending burst */
+		return true;
+	}
+	spi_tx_cursor = 0u;
+	return false;
 }
 
 /* Decode an in-buffer request envelope; on success, dispatch and
  * stage the reply.  Called once the byte stream looks complete --
- * see spi_slave_cs_high() which fires on CS de-assert. */
-static void decode_and_dispatch(void)
+ * see spi_slave_cs_high() which fires on CS de-assert.
+ *
+ * Returns true when this call staged a FRESH reply, i.e. went through
+ * stage_reply(): a decoded request, an error envelope, or the tar-pit
+ * breaker.  False for the drain / empty-transaction rewinds, which only
+ * re-arm the reply already staged.  The ATTN line (hal/transport_hw_gd32.c)
+ * rises after a fresh stage and only conditionally otherwise. */
+static bool decode_and_dispatch(void)
 {
 	/* Empty transaction: CS toggled with no captured bytes.  Not only the
      * idle case -- when a host read collides with this handler still
@@ -132,12 +228,7 @@ static void decode_and_dispatch(void)
      * its request was never decoded.  Hazard fingerprinted on silicon
      * 2026-06-06 (byte-exact COUNTER_READ replays, phase-dependent). */
 	if (spi_rx_len == 0u) {
-		if (++spi_drain_streak > SPI_DRAIN_REWIND_BOUND) {
-			stage_error_reply(STATUS_IO); /* tar-pit breaker, see above */
-			return;
-		}
-		spi_tx_cursor = 0u;
-		return;
+		return drain_rewind();
 	}
 
 	/* Request and reply ride SEPARATE CS transactions.  When the host reads a
@@ -157,7 +248,7 @@ static void decode_and_dispatch(void)
 		for (size_t i = 0u; i < spi_rx_len; i++) {
 			if (spi_rx_buf[i] != 0u) {
 				stage_error_reply(STATUS_IO);
-				return;
+				return true;
 			}
 		}
 		/* All-0x00: reply-drain.  REWIND the cursor, don't just keep the
@@ -173,12 +264,9 @@ static void decode_and_dispatch(void)
          * with the correct reply intact in the buffer.  Rewinding makes
          * the re-arm idempotent: every drain re-stages the same reply,
          * so the host's re-read schedule converges as documented. */
-		if (++spi_drain_streak > SPI_DRAIN_REWIND_BOUND) {
-			stage_error_reply(STATUS_IO); /* tar-pit breaker, see above */
-			return;
-		}
-		spi_tx_cursor = 0u;
-		return;
+		const bool fresh = drain_rewind();
+		if (!fresh) spi_reply_undrained = false; /* the host's reply read just ended */
+		return fresh;
 	}
 
 	/* A request addressed to us (leading SOF) but too short to hold even an
@@ -186,7 +274,7 @@ static void decode_and_dispatch(void)
      * framing error -> STATUS_IO so the host re-syncs. */
 	if (spi_rx_len < 4u) {
 		stage_error_reply(STATUS_IO);
-		return;
+		return true;
 	}
 
 	const size_t   payload_len = spi_rx_len - 4u; /* SOF + CMD + .. + CRC(2) */
@@ -197,22 +285,64 @@ static void decode_and_dispatch(void)
 	TS_ONLY(const uint32_t ts_crc1 = timing_stats_now();)
 	if (got_crc != expect_crc) {
 		stage_error_reply(STATUS_IO);
-		return;
+		return true;
 	}
 
-	const uint8_t              cmd = spi_rx_buf[1];
-	uint8_t                    reply_pl[GD32_BRIDGE_MAX_PAYLOAD_BYTES];
+	/* Payload-length enforcement (v0.15, after the CRC so a garbage length
+	 * cannot reach here).  Only CMD_BATCH requests may exceed the base 65-byte
+	 * envelope, and then only up to the negotiated max_payload; every other
+	 * opcode -- OTA 0xF0..0xFF and ADC_DSP_STAGE_PUSH included -- keeps the
+	 * v0.14 limit.  That is what keeps the 0.14 exposure to a capture merged
+	 * with the next transaction's zero filler (the palindromic-CRC hole
+	 * src/ota.c documents) exactly as narrow as it was when the RX buffer
+	 * truncated at 69 bytes. */
+	const uint8_t  cmd = spi_rx_buf[1];
+	const uint16_t mp  = protocol_link_max_payload(GD32_BRIDGE_LINK_SPI);
+	if (cmd == (uint8_t)CMD_BATCH) {
+		if (payload_len > mp) {
+			stage_error_reply(STATUS_INVAL);
+			return true;
+		}
+	} else if (payload_len > GD32_BRIDGE_MAX_PAYLOAD_BYTES) {
+		stage_error_reply(STATUS_INVAL);
+		return true;
+	}
+	/* Only BATCH and READ2 replies may use the negotiated ceiling. */
+	const size_t reply_cap = (cmd == (uint8_t)CMD_BATCH || cmd == (uint8_t)CMD_ADC_STREAM_READ2)
+	                             ? (size_t)mp
+	                             : (size_t)GD32_BRIDGE_MAX_PAYLOAD_BYTES;
+
+	/* A new, valid request supersedes whatever the host was waiting on: cancel a
+	 * deferred command still converting (its reply would otherwise land on top
+	 * of this one), then drop the previous reply.  Dropping it BEFORE dispatch
+	 * (not at stage time) is what keeps a deferred command's reply buffer empty
+	 * until the burst completes -- see spi_reply_pending. */
+	if (spi_reply_pending) protocol_deferred_abort();
+	spi_tx_len        = 0u;
+	spi_tx_cursor     = 0u;
+	spi_drain_streak  = 0u;
+	spi_reply_pending = true;
+
 	size_t                     reply_pl_len = 0u;
 	const gd32_bridge_status_t st = protocol_dispatch(GD32_BRIDGE_LINK_SPI,
 	                                                  cmd,
 	                                                  payload_len > 0u ? &spi_rx_buf[2] : NULL,
 	                                                  payload_len,
-	                                                  reply_pl,
-	                                                  sizeof(reply_pl),
+	                                                  spi_reply_scratch,
+	                                                  reply_cap,
 	                                                  &reply_pl_len);
 	TS_ONLY(const uint32_t ts_disp1 = timing_stats_now();)
-	stage_reply((uint8_t)st, reply_pl, reply_pl_len);
+	if (st == STATUS_DEFERRED) {
+		/* Burst armed; spi_deferred_reply stages the reply from the DMA-complete
+		 * interrupt.  It cannot have run yet (same priority as this ISR), but a
+		 * host harness may complete it synchronously inside dispatch -- then it
+		 * has already staged and cleared the flag, and there is nothing to do.
+		 * No FRESH reply was staged here, so the ATTN line has nothing to raise. */
+		return false;
+	}
+	stage_reply((uint8_t)st, spi_reply_scratch, reply_pl_len);
 	TS_ONLY(timing_stats_record(ts_crc0, ts_crc1, ts_disp1, timing_stats_now(), cmd);)
+	return true;
 }
 
 /* --------------------------------------------------------------- */
@@ -237,10 +367,11 @@ void spi_slave_rx_byte(uint8_t b)
      * since the trailing CRC bytes never landed in the buffer. */
 }
 
-/* Call on CS rising-edge: signals end of request envelope. */
-void spi_slave_cs_high(void)
+/* Call on CS rising-edge: signals end of request envelope.  Returns true
+ * when a fresh reply was staged (see decode_and_dispatch). */
+bool spi_slave_cs_high(void)
 {
-	decode_and_dispatch();
+	return decode_and_dispatch();
 }
 
 /* Hardware-side faults which make the captured byte run untrustworthy --
@@ -253,7 +384,7 @@ void spi_slave_cs_high(void)
 void spi_slave_transport_error(void)
 {
 	spi_rx_len = 0u;
-	stage_error_reply(STATUS_IO);
+	stage_error_reply(STATUS_IO); /* also aborts a burst still converting for the lost request */
 }
 
 /* Returns the next staged reply byte.  On the gd32 backend the drain
@@ -278,13 +409,22 @@ bool spi_slave_tx_pending(void)
 	return spi_tx_cursor < spi_tx_len;
 }
 
+bool spi_slave_reply_undrained(void)
+{
+	/* A deferred command still converting owes the host a reply too. */
+	return spi_reply_undrained || spi_reply_pending;
+}
+
 void transport_spi_init(void)
 {
-	spi_rx_len       = 0u;
-	spi_tx_len       = 0u;
-	spi_tx_cursor    = 0u;
-	spi_drain_streak = 0u;
-	spi_seq          = 0u;
+	spi_reply_undrained = false;
+	spi_rx_len          = 0u;
+	spi_tx_len          = 0u;
+	spi_tx_cursor       = 0u;
+	spi_drain_streak    = 0u;
+	spi_seq             = 0u;
+	spi_reply_pending   = false;
+	protocol_deferred_attach(spi_deferred_reply);
 	/* SPI1 slave + CS-EXTI bring-up lives in the gd32 HAL backend
      * (hal/transport_hw_gd32.c); the stub backend's weak no-op keeps
      * this hardware-free for host-side protocol tests. */

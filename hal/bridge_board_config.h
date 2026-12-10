@@ -80,6 +80,28 @@
  * (these pins also offer I2C1/I2C2 on other AFs — not used here). */
 #define BRIDGE_SPI_GPIO_AF GPIO_AF_5
 
+/* ATTN (v0.15 data-ready / attention line): GD32 PA14 -> RZ/V2N P71, active
+ * HIGH, push-pull, a LEVEL (low = deasserted).  PA14 is SWCLK: when ATTN is
+ * not enabled the pin is left in its SWD alternate function with the reset
+ * pull-down, so the host reads it as deasserted, and the firmware never
+ * drives it while a debugger may be driving it (docs/protocol-v0.15-design.md
+ * section 4.2, rules F1..F5).  Drive: slowest speed class, no pull.
+ *
+ * PA14 MUST NEVER appear in a GPIOx_LOCK mask: the lock freezes
+ * CTL/OMODE/OSPD/PUD/AFSEL until the next reset, and ATTN has to switch
+ * between output and the SWD alternate function at run time.  The GPIOA mask
+ * lives here so the assert below can see both. */
+#define BRIDGE_ATTN_PORT    GPIOA
+#define BRIDGE_ATTN_PIN     GPIO_PIN_14
+#define BRIDGE_ATTN_PIN_NUM 14u
+
+/* GPIOA lock set applied at the end of bridge_transport_i2c_hw_init():
+ * PA15 (I2C0 SCL) | PA10 (SPI1 MISO) | PA9 (SPI1 SCK) | PA8 (SPI1 NSS). */
+#define BRIDGE_GPIOA_LOCK_MASK 0x8700u
+_Static_assert((BRIDGE_GPIOA_LOCK_MASK & (1u << BRIDGE_ATTN_PIN_NUM)) == 0u,
+               "PA14 (ATTN / SWCLK) must never be in the GPIOA lock mask: the lock is "
+               "irreversible until reset and ATTN toggles PA14's mode at run time");
+
 /* =================================================================== */
 /* I2C slave transport — shared BRD_I2C management bus.                */
 /* 7-bit slave address from the protocol header (default 0x70).        */
@@ -103,6 +125,35 @@
  * Datasheet lists I2C0_SCL on PA15 and I2C0_SDA on PB9. */
 #define BRIDGE_I2C_GPIO_AF GPIO_AF_4
 
+/* =================================================================== */
+/* I2C master proxy (protocol v0.17, hal/gd32/i2cm.c).                 */
+/* E1M-X I2C3 bus = GD32 I2C2 peripheral (PC8/PC9, AF8).  The E1M-X    */
+/* names the bus I2C3; the GD32 numbers its peripherals from zero, so  */
+/* the same bus is I2C2 here.  SoM 2625-R2: PC8 = SCL (pad A24),       */
+/* PC9 = SDA (pad A23); no SoM pull-ups (carrier / module provide).    */
+/*                                                                     */
+/* Pin/AF source: GD32G553xx Datasheet Rev1.5, pin alternate-function  */
+/* table: PC8 AF8 = I2C2_SCL, PC9 AF8 = I2C2_SDA.  Cross-check: vendor */
+/* Examples/I2C/I2C_EEPROM/i2c.h (GD32G533 branch: I2C2 on PC8/PC9,    */
+/* GPIO_AF_8).                                                         */
+/* =================================================================== */
+#define BRIDGE_I2CM_PERIPH   I2C2
+#define BRIDGE_I2CM_RCU      RCU_I2C2
+#define BRIDGE_I2CM_RCU_IDX  IDX_I2C2
+#define BRIDGE_I2CM_CK_SRC   RCU_I2CSRC_APB1
+#define BRIDGE_I2CM_SCL_PORT GPIOC
+#define BRIDGE_I2CM_SCL_PIN  GPIO_PIN_8
+#define BRIDGE_I2CM_SDA_PORT GPIOC
+#define BRIDGE_I2CM_SDA_PIN  GPIO_PIN_9
+
+/* A build may still override the AF number with -DBRIDGE_I2CM_GPIO_AF=. */
+#ifndef BRIDGE_I2CM_GPIO_AF
+#define BRIDGE_I2CM_GPIO_AF     GPIO_AF_8
+#define BRIDGE_I2CM_AF_VERIFIED 1
+#else
+#define BRIDGE_I2CM_AF_VERIFIED 1
+#endif
+
 /* I2C timing (PSC / SCLDEL / SDADEL) is computed at runtime in
  * bridge_transport_i2c_hw_init() from the live APB1 kernel clock, so it
  * needs no static value here.  Slave timing only needs setup/hold +
@@ -123,6 +174,49 @@
 #define BRIDGE_I2C_IRQ_SUBPRIO         0u
 #define BRIDGE_ADC_STREAM_LAP_IRQ_PRIO 3u
 
+/* ADC burst-read DMA (CMD_ADC_READ, hal/gd32/adc.c).  Its transfer-complete IRQ
+ * stages the SPI reply, so it runs at the CS EXTI's preemption priority: the
+ * two cannot preempt each other, which is what makes the staged-reply buffer
+ * safe between them with no critical section (src/transport_spi.c).  The
+ * sub-priority only orders simultaneous pendings; 0 services a finished burst
+ * before a CS edge that arrived in the same window.  It must still preempt the
+ * I2C ISR, whose blocking ADC_READ waits on it. */
+#define BRIDGE_ADC_BURST_IRQ_PRIO    BRIDGE_CS_IRQ_PRIO
+#define BRIDGE_ADC_BURST_IRQ_SUBPRIO 0u
+
+/* DMA channel map (GD32G553: DMA0 + DMA1, 7 channels each; the DMAMUX channel
+ * serving DMA0 CHn is n, serving DMA1 CHn is n + 7).  Every user in the tree:
+ *
+ *   DMA0 CH0  ADC stream 0 ring       (hal/gd32/adc_stream.c, DMAMUX 0)
+ *   DMA0 CH2  SPI1 TX                 (hal/transport_hw_gd32.c, DMAMUX 2)
+ *   DMA0 CH3  SPI1 RX                 (hal/transport_hw_gd32.c, DMAMUX 3)
+ *   DMA1 CH0  ADC stream 1 ring       (hal/gd32/adc_stream.c, DMAMUX 7)
+ *   DMA1 CH1  ADC burst read, ADC0   (hal/gd32/adc.c,        DMAMUX 8)  <- these
+ *   DMA1 CH2  ADC burst read, ADC1   (hal/gd32/adc.c,        DMAMUX 9)  <- four
+ *   DMA1 CH3  ADC burst read, ADC2   (hal/gd32/adc.c,        DMAMUX 10) <- are the
+ *   DMA1 CH4  ADC burst read, ADC3   (hal/gd32/adc.c,        DMAMUX 11) <- burst set
+ *
+ * Each converter has its own burst channel (converter slot n = ADC<n> -> DMA1
+ * CH(n+1)), so a CMD_ADC_READ on one converter never contends with a burst on
+ * another for the DMA: only a same-converter request is BUSY.  The bursts take
+ * DMA1 so they never queue behind the ULTRA_HIGH SPI channels on DMA0, and
+ * channels no stream can claim (streams only ever use CH0), so a running stream
+ * cannot collide with them.  The DMAMUX request each channel is routed from is
+ * adc_dma_request_id(converter), written by dma_init() per burst.  Free:
+ * DMA0 CH1/CH4..CH6, DMA1 CH5..CH6.  Each channel's IRQ vector is
+ * DMA1_Channel<n>_IRQHandler in hal/gd32/adc.c. */
+#define BRIDGE_ADC_BURST_DMA     DMA1
+#define BRIDGE_ADC_BURST_DMA_RCU RCU_DMA1
+/* Indexed by converter slot: ADC0, ADC1, ADC2, ADC3. */
+#define BRIDGE_ADC_BURST_DMA_CHANNELS    { DMA_CH1, DMA_CH2, DMA_CH3, DMA_CH4 }
+#define BRIDGE_ADC_BURST_DMAMUX_CHANNELS { 8u, 9u, 10u, 11u }
+#define BRIDGE_ADC_BURST_DMA_IRQNS \
+	{ DMA1_Channel1_IRQn, DMA1_Channel2_IRQn, DMA1_Channel3_IRQn, DMA1_Channel4_IRQn }
+
+_Static_assert(BRIDGE_ADC_BURST_IRQ_PRIO == BRIDGE_CS_IRQ_PRIO,
+               "ADC burst completion must share the CS EXTI preemption priority");
+_Static_assert(BRIDGE_ADC_BURST_IRQ_PRIO < BRIDGE_I2C_IRQ_PRIO,
+               "ADC burst completion must preempt the I2C ISR that blocks on it");
 _Static_assert(BRIDGE_CS_IRQ_PRIO < 4u, "PRE2_SUB2 has two preemption bits");
 _Static_assert(BRIDGE_I2C_IRQ_PRIO < 4u, "PRE2_SUB2 has two preemption bits");
 _Static_assert(BRIDGE_ADC_STREAM_LAP_IRQ_PRIO < 4u, "PRE2_SUB2 has two preemption bits");

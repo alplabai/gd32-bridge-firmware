@@ -361,6 +361,159 @@ SPI and I2C. Handler: [`src/boot_config.c`](src/boot_config.c),
 
 Wire doc: alp-sdk `docs/gd32-bridge-protocol.md`.
 
+## Protocol v0.15 (negotiated)
+
+`GET_VERSION` reports `0.17.0` (0.16 = v0.15 plus GPIO bits 21/22, E1M IO15/IO26; 0.17 = 0.16 plus GPIO bits 23..26, CAM_EN_LDO0..3, and the I2C3 master proxy, see below). The full design -- wire layouts, the grant
+algorithm, the ATTN pin rules -- is
+[`docs/protocol-v0.15-design.md`](docs/protocol-v0.15-design.md); the points a
+firmware reader needs:
+
+* **Everything new is opt-in per link.** The 6-byte form of `CMD_LINK_FEATURES`
+  (`want:u32`, `max_payload_req:u16`; 10-byte reply `granted`, `supported`,
+  `max_payload`) negotiates `STATUS_SEQ`, `BIG_FRAME`, `ATTN`, `ADC_STREAM2` and
+  `BATCH` on the SPI link. The legacy 1-byte form still keeps only `STATUS_SEQ`
+  and clears the rest, so an un-negotiated SPI link is byte-identical to v0.14
+  in both directions.
+* **`BIG_FRAME`** lifts the payload ceiling to at most 252 bytes (a 256-byte SPI
+  frame) for exactly two things: `CMD_BATCH` (`0x04`) requests and replies, and
+  `CMD_ADC_STREAM_READ2` (`0x3C`) replies. Every other opcode -- OTA
+  `0xF0..0xFF` included -- keeps the 65-byte limit, which
+  `src/transport_spi.c` enforces after the CRC check. `OTA_CHUNK_MAX` stays 56
+  (asserted in `src/ota.c`).
+* **`ATTN`** is a level on GD32 `PA14` (`P71` on the RZ/V2N): high means a reply
+  is armed or a watermark event is pending. `PA14` is also SWCLK, so the
+  firmware drives it only while `ATTN` is in the link's feature word, never
+  while a debugger is attached (`DHCSR.C_DEBUGEN`), and never adds it to a GPIO
+  lock mask. Any reset returns it to SWCLK. The drive points live in
+  `hal/transport_hw_gd32.c`; the pin is `BRIDGE_ATTN_*` in
+  [`hal/bridge_board_config.h`](hal/bridge_board_config.h).
+* **`CMD_ADC_STREAM_BEGIN2` / `_READ2`** report the *realised* sample rate
+  (`tick_hz / period_ticks`), refuse a rate whose conversion time does not fit
+  the pacing period, size the ring for at least a 5 ms lap at the realised rate (at least `2 x watermark`, so the granted watermark can exceed the requested one), and report overrun as
+  `dropped` on an `OK` reply (never `BUSY`) with a `first_index` delivered
+  index; `dropped = 0xFFFFFFFF` means a gap of unknown length. The
+  vendor-header-free arithmetic is `hal/gd32/adc_stream2.c`, host-tested in
+  `tests/unit/adc_stream2/`.
+* **`CMD_BATCH`** runs up to 16 allow-listed operations through the same
+  handlers as standalone requests, validates the whole request before executing
+  anything, and stops at the first non-`OK` sub-status.
+* **The one unconditional change is the I2C opcode allow-list**: the I2C link
+  carries only `0x00..0x03`, `0x10`, `0x11`, `0x20`, `0x21` (PWM_SET/GET, v0.17), `0x41`,
+  `0x42` (`BOOT_CONFIG`), `0x81`, `0xA0..0xA2` (`I2CM_*`, I2C only) and `0xF0..0xFF`;
+  every other opcode answers an empty `STATUS_NOSUPPORT` and never reaches its
+  handler. `bridge_i2c_denied_count` / `bridge_i2c_denied_last_cmd` (SWD-readable)
+  record the refusals. SPI is unrestricted except that the `I2CM_*` opcodes
+  (`0xA0..0xA2`) answer `STATUS_NOSUPPORT` on SPI.
+
+The cost: `.bss` grows by about 1 KB (256-byte SPI buffers, a 252-byte static
+reply scratch in place of a 65-byte stack buffer), and `BRIDGE_SPI_DMA_BUF_LEN`
+is 260. Bench items that remain open are in
+[`docs/BENCH.md`](docs/BENCH.md) Phase 11.
+
+## Low-power modes (`CMD_POWER_MODE_SET`, `0x28`, SPI only)
+
+Request: `mode:u8 flags:u8 wake_bitmap:u32 wake_after_ms:u32`, empty reply.
+`flags` was reserved padding, so a host that predates it sends 0 and nothing
+changes for it. Policy lives in `hal/gd32/power_policy.h` (vendor-free,
+host-tested in `tests/unit/power_wake/`); the entry/wake sequence is
+`hal/gd32/power.c`.
+
+| Mode | What runs | Wake | Notes |
+|---|---|---|---|
+| 0 RUN | everything | | Also cancels a latched, not yet executed mode 2/3 request and stops its RTC timer. |
+| 1 SLEEP | clocks and peripherals; CPU in `WFI` | any interrupt | Already the idle state of `main()`; never refused, ADC/PWM/DAC/OTA keep running. Only `entries[1]` is countable. |
+| 2 DEEP_SLEEP | RAM and registers kept, core + PLL/IRC8M gated | SPI CS falling (EXTI 8), I2C address match (flag `WAKE_I2C`, EXTI 31 unconfirmed, timed requests only), RTC timer (EXTI 19) | Executed at base level once the host has read the reply out (SPI; waits up to 500 ms of wall time (DWT-measured), then the request is dropped and counted in `refused_late`). Resumes in place; the PLL (`system_clock_216m_irc8m` configuration) is re-locked before any handler runs. |
+| 3 STANDBY | nothing; SRAM lost | NRST, RTC timer (no WKUP pad is free on this SoM) | The wake is a reset: re-handshake, all link features cleared (design F5). |
+
+* **Refusals (`STATUS_BUSY`)** for modes 2 and 3 while an ADC stream, a PWM
+  output or input-capture claim, a driven DAC output, an OTA session (BEGIN to
+  COMMIT/ABORT, or an erase running) or an unconfirmed trial / boot-config
+  commit is live. Refused before any hardware is touched and counted in
+  `refused_busy`. A request that was accepted and then overtaken by such
+  activity before the entry is dropped (`refused_late`); the host sees the
+  feature's own reply, not an error. Encoders (TIMER1..4 in quadrature mode)
+  are not gated: their counters keep their value but do not count in Deep-sleep.
+* **Bounded sleep.** Modes 2 and 3 always need a timer (`wake_after_ms > 0`
+  or the RTC/TIMER bit), else `STATUS_INVAL`. `WAKE_I2C` only adds an early
+  wake on a BRD_I2C address match; an **untimed** `WAKE_I2C` request is refused
+  with `STATUS_OUT_OF_RANGE` until the I2C0 wake line is bench-proven. A timer
+  the watchdog would cut short (FWDGT counting through the mode, > 300 ms) is
+  `STATUS_OUT_OF_RANGE` too. `flags` other than `WAKE_I2C`, or any flag on mode
+  0/1/3, answers `STATUS_INVAL`. Mode 0 and mode 1 both cancel a latched mode
+  2/3 request.
+* **`WAKE_I2C`.** WUEN only works with the I2C0 kernel clock on IRC8M (APB1 is
+  gated in Deep-sleep), so while it is armed I2C0 runs from CK_IRC8M (8 MHz,
+  timing re-derived by `bridge_transport_i2c_hw_init()`) and EXTI line 31 is
+  armed (rising, interrupt, like line 19); SCL is stretched until the CPU is
+  back, so the transaction that woke the part completes. After the wake the
+  line is disabled and, once I2C0 is idle, the base-level tick puts it back on
+  APB1. **The EXTI line number is UNCONFIRMED**: the vendor header names NVIC
+  IRQ 31 (`I2C0_EV_WKUP`) but carries no EXTI line table, and the UM table
+  (the one that puts the RTC wakeup on line 19) was not reachable when this
+  was written. Bench item: confirm the line and that it is configurable.
+  POWER_MODE_SET is not on the I2C opcode allow-list, so the request itself is
+  always SPI. A firmware that predates `flags` ignores byte 1; that is benign
+  because it still demands a timer, so the timer wakes it (CS also does).
+* **Link state.** SRAM is retained in Deep-sleep, so `STATUS_SEQ` and the
+  negotiated features survive. ATTN is driven low when an accepted transition
+  starts and stays low until the next CS edge; no stream can be live in modes
+  2/3 so nothing is lost, and in SLEEP the first CS edge re-evaluates it.
+* **Host retry rule.** A CS wake ends on IRC8M: the frame clocked during the
+  waking transaction is lost (it fails the CRC and is never executed). After a
+  mode-2 request the host (alp-sdk) sends a PING to wake the part, waits the
+  wake latency (default 2 ms, covers the PLL relock), sends a RUN
+  (`POWER_MODE_SET` mode 0), and retries up to `wake_retries` (default 2, so 3
+  attempts) on `ALP_ERR_IO` / timeout. All opcodes are safe to resend in that
+  case because a lost frame never reached its handler.
+* **Protocol version.** The `flags` byte, `STATUS_BUSY` refusals,
+  `STATUS_OUT_OF_RANGE` and the RUN / SLEEP cancel semantics described here
+  ship as part of protocol 0.17 together with the 0.15 to 0.17 stack
+  (`PROTOCOL_VERSION_MINOR` is not bumped by this change). A host gates them on
+  `GET_VERSION` minor >= 17.
+* **Gated activity.** At request time modes 2/3 answer `BUSY` while an I2C3
+  proxy (i2cm) job is in flight (a weak `bridge_hw_i2cm_busy()` defaults to
+  idle until the proxy lands); RUN and SLEEP are never refused for it. Once a
+  request has been accepted, a job still running at entry time does NOT drop
+  it: the entry keeps waiting (jobs are bounded, <= 30 ms) like the reply-read
+  wait, under the same 500 ms DWT bound, and is abandoned (`refused_late`) only
+  if the bound expires. The entry also waits for the reply to be read out on
+  either link: SPI until CS rises, I2C until the STOP that ends the reply read.
+  The Linux `gpio-gd32-bridge` driver's 1 Hz `GPIO_WRITE` replay starts a new
+  I2C transaction, which abandons any unread staged I2C reply, so in practice an
+  unread I2C reply rarely holds the entry for the full 500 ms. This is intended:
+  an abandoned reply is never read.
+* **DAC limitation.** There is no DAC disable opcode and `DAC_SET` 0 mV is
+  clamped to the buffer's 200 mV floor (the output is still driven), so a
+  channel stays "driven" until reset and mode 2/3 answers `BUSY` from then on.
+* **Diagnostics (SWD).** `bridge_power_diag` (`power_policy.h`): `entries[4]`,
+  `wakes[4]` (mode 2 only), `refused_busy`, `refused_late`, `last_mode`,
+  `last_wake_source` (1 CS, 2 I2C, 3 RTC, 4 other), `last_wake_pd0` (raw
+  EXTI_PD0), `last_wake_restore_cyc` (DWT cycles from the `WFI` return to the
+  clock and I2C restored, counted partly on IRC8M), `i2c_wake_armed`. It lives in
+  SRAM, so a Standby wake zeroes it; the cause is in the reset-reason report (`CMD_RESET_REASON`).
+
+### Bench plan (E1M-V2M103, R&D unit 0008)
+
+1. **Current per mode.** The PSU CH1 reading is the whole module, not the GD32,
+   so it only shows a step; measure the GD32 itself at its VDD decoupling /
+   supply test point if the carrier exposes one (name it in the log), else
+   report the module delta between RUN, SLEEP and mode 2/3 with the A55/M33
+   quiescent. Repeat each mode with `WAKE_I2C` set and clear, and with and
+   without the RTC timer.
+2. **Wake latency.** Scope PA8 (CS, SPI) and the first valid reply edge; for
+   I2C scope SCL/SDA (BRD_I2C, address `0x70`) from the address byte to the ACK.
+   Cross-check against `last_wake_restore_cyc` and `last_wake_source` read over
+   SWD. Record the host wake pulse + wait that makes the first real frame pass.
+3. **Soak.** Loop 1000 times: `POWER_MODE_SET(2, ...)`, wait, wake by CS (and a
+   second pass by I2C `GET_VERSION`), then a CRC-checked `GET_VERSION` and a
+   `GPIO_READ`; require `entries[2] == wakes[2]`, no `ALP_ERR_IO` after the
+   retry rule, `STATUS_SEQ` still advancing, and `bridge_core_clock_matches`
+   true after every wake. Add 100 mode-3 cycles with an RTC wake and require a
+   clean re-handshake each time.
+4. **Refusals on silicon.** With an ADC stream running, mode 2 must answer
+   `BUSY` and the stream must continue unbroken; same for a PWM channel, a DAC
+   output and an open OTA session.
+
 ## GPIO + PWM channel maps
 
 The wire-side **logical** ids that the protocol uses do **not**
@@ -375,8 +528,17 @@ ADC and encoder maps in `hal/gd32/adc.c` (`adc_channels_map[]`) and
 Host code reaches a channel by its logical id; the firmware
 translates internally.
 
-`gpio_pad_map[]` is 21 entries: 18 E1M IO pads (bits 0-17) plus three
-sideband bits (18, 19, 20) that are not E1M pads at all -- `BT_REG_ON`
+`CMD_PWM_SET` (`0x20`, payload `ch(1) pad(1) period_ns(4 LE) duty_ns(4 LE)`)
+with `period_ns == 0` is **STOP**: the pad is driven to its idle low level
+and the channel's claim on its timer (TIMER0: PWM0..3, TIMER7: PWM4..7) is
+released, so `PWM_SINGLE_PULSE` on a sibling works again without a GD32
+reset.  `duty_ns` must be 0 for a stop (`STATUS_INVAL` otherwise).  The
+shared auto-reload is left unchanged.  This needs no protocol minor bump:
+firmware before this change answers period 0 with `STATUS_OUT_OF_RANGE`.
+
+`gpio_pad_map[]` is 27 entries: 20 E1M IO pads (bits 0-17, 21, 22) plus seven
+sideband bits (18, 19, 20, 23..26) that are not E1M pads at all -- the
+camera LDO enables `CAM_EN_LDO0..3` (bits 23..26, described after the table) and `BT_REG_ON`
 (GD32 `PE14`) and `WL_REG_ON` (GD32 `PE15`), the Murata
 LBEE5HY2FY-922 Wi-Fi/BT module's power enables, and `CAN_STBY` (GD32
 `PB13`), the shared standby line for the two on-module TCAN1044
@@ -409,7 +571,7 @@ repeating it:
 |   8 | PC14     | E1M IO24    |
 |   9 | PC15     | E1M IO25    |
 |  10 | PB11     | E1M IO27    |
-|  11 | PC2      | E1M IO28    |
+|  11 | PE9      | E1M IO28    |
 |  12 | PD11     | E1M IO29    |
 |  13 | PD10     | E1M IO30    |
 |  14 | PE12     | E1M IO31    |
@@ -419,6 +581,18 @@ repeating it:
 |  18 | PE14     | BT_REG_ON   |
 |  19 | PE15     | WL_REG_ON   |
 |  20 | PB13     | CAN_STBY    |
+|  21 | PB4      | E1M IO15    |
+|  22 | PC2      | E1M IO26    |
+|  23 | PC3      | CAM_EN_LDO0 |
+|  24 | PE8      | CAM_EN_LDO1 |
+|  25 | PE7      | CAM_EN_LDO2 |
+|  26 | PE10     | CAM_EN_LDO3 |
+
+Bit 21 (`PB4`) is believed to be the JTAG NJTRST pin at reset (AF mode with
+a pull-up), so `bridge_hw_init` parks it analog / no pull at boot; debug
+access on this board is believed to be SWD only. TODO(unverified): no User
+Manual or datasheet page is cited for either claim yet; confirm by reading
+GPIOB CTL/PUD before and after init over SWD.
 
 Bits 8/9 (`PC14`/`PC15`, E1M IO24/IO25) are not ordinary pads: they are
 supplied through the backup-domain power switch together with SE_RST
@@ -445,6 +619,85 @@ yet); firmware v0.12 and earlier do the same for bit 20. A host
 relying on bits 18/19 must require `PROTOCOL_VERSION_MINOR >= 11`,
 and on bit 20 must require `PROTOCOL_VERSION_MINOR >= 13` (both via
 `GET_VERSION`), before trusting that the write actually took effect.
+Bits 21/22 (E1M IO15/IO26) need `PROTOCOL_VERSION_MINOR >= 16` (0.15
+firmware lacks them); older firmware ignores them and still returns
+`STATUS_OK`. Like the other E1M pads they have no boot-time drive; the first
+host read promotes them to a floating input (no pull) and the first write
+drives them. `PC14` (bit 8) is untouched and `LXTAL` stays disabled.
+
+Bits 23..26 (`CAM_EN_LDO0..3`, GD32 `PC3`, `PE8`, `PE7`, `PE10`) are the
+camera LDO enables (SoM 2625-R2) -- sideband,
+not E1M pads. They are **output-only** and boot **OUTPUT driven LOW** (LDOs
+off), like the REG_ON lines: a host powers a camera rail by writing the bit
+high via `CMD_GPIO_WRITE`, and a read reports the measured pad level without
+ever demoting the pad to input. As with bits 18..20, any GD32 reset puts them
+back to LOW, so the host must re-assert them after `CMD_RESET_REASON` reports a
+reset. A host relying on bits 23..26 must require
+`PROTOCOL_VERSION_MINOR >= 17`; 0.16 firmware ignores them and still returns
+`STATUS_OK`. `PC14` is unused on SoM 2625-R2 (next revision) and is **not**
+added.
+
+## I2C3 master proxy (protocol 0.17)
+
+The E1M-X I2C3 bus = GD32 I2C2 peripheral (`PC8` = SCL, pad A24; `PC9` = SDA,
+pad A23, both AF8; the E1M-X numbers the bus from 3, the GD32 from 0; SoM
+2625-R2, no SoM pull-ups -- the carrier / module provides them) is
+exposed to the Linux host as a master over three opcodes, **I2C link only**
+(BRD_I2C `0x70`, 65 B payload; `STATUS_NOSUPPORT` on SPI, never in
+`CMD_BATCH`). All three need `PROTOCOL_VERSION_MINOR >= 17`.
+
+| Opcode | Request | Reply |
+|-------:|---------|-------|
+| `0xA0` `I2CM_CONFIG` | `bus_khz:u16` -- `100` or `400`; `0` releases `PC8`/`PC9` to hi-Z | empty |
+| `0xA1` `I2CM_XFER`   | `tag:u8 addr7:u8 flags:u8(=0) wlen:u8(<=60) rlen:u8(<=62) wdata[wlen]` | empty |
+| `0xA2` `I2CM_RESULT` | empty | `tag:u8 result:u8 nread:u8 rdata[nread]` |
+
+* `CONFIG` runs the 9-clock bus recovery, then takes the pads. Any other speed
+  is `STATUS_INVAL`; the stub HAL answers `STATUS_NOSUPPORT`; `STATUS_BUSY`
+  while a job runs. The pads stay hi-Z until the first `CONFIG`, and are
+  released again (proxy "unconfigured") after a Deep-sleep wake.
+* `XFER` only validates and queues: `STATUS_OK` queued, `STATUS_BUSY` a job is
+  queued or running, `STATUS_NOT_READY` no `CONFIG` yet. `wlen > 0 && rlen > 0`
+  is `S W.. Sr R.. P`; write only; read only; `wlen = rlen = 0` is a quick
+  write probe. A new `XFER` discards an uncollected result.
+* `RESULT`: `STATUS_BUSY` (empty) while the job runs, `STATUS_NOT_READY` if no
+  job ran since `CONFIG`, otherwise `STATUS_OK` with the payload above. The
+  result stays readable until the next `XFER` / `CONFIG`, so a lost read can
+  be repeated. A Deep-sleep wake leaves the proxy unconfigured, so an
+  uncollected result is lost across a sleep (`RESULT` then answers
+  `STATUS_NOT_READY`): collect it before requesting Deep-sleep, and send
+  `CONFIG` again after the wake. The outer `STATUS` keeps its generic meaning; the bus outcome
+  is `result`: `0` OK, `1` NACK_ADDR (-ENXIO), `2` NACK_DATA (-EIO),
+  `3` ARB_LOST (-EAGAIN), `4` BUS_ERROR (-EIO), `5` TIMEOUT (-ETIMEDOUT),
+  `6` BUS_STUCK (-EBUSY).
+* The transfer runs at base level from `bridge_hw_tick()` (like
+  `ota_erase_tick()`), polled, no DMA: ~10 ms SCL-low timeout, 20 ms job
+  deadline. After a failed job the driver recovers the bus (up to 9 SCL pulses
+  at ~100 kHz on `PC8` as open-drain GPIO, a STOP, back to the I2C alternate
+  function); `PC9` still low afterwards is `BUS_STUCK`. `POWER_MODE_SET`
+  answers `STATUS_BUSY` while a job is queued or running.
+* Layout: `hal/gd32/i2cm_core.[ch]` (vendor-header-free job state machine,
+  host-tested in `tests/unit/i2cm/`) and `hal/gd32/i2cm.c` (the polled I2C2
+  register driver).
+
+Pin routing: GD32G553xx Datasheet Rev1.5, pin alternate-function table: PC8
+AF8 = I2C2_SCL, PC9 AF8 = I2C2_SDA (cross-check: vendor
+Examples/I2C/I2C_EEPROM/i2c.h, GD32G533 branch: I2C2 on PC8/PC9, `GPIO_AF_8`).
+`BRIDGE_I2CM_GPIO_AF` in [`hal/bridge_board_config.h`](hal/bridge_board_config.h)
+defaults to `GPIO_AF_8` and can be overridden at build time. Run on silicon
+(V2M103): CONFIG ok, NACK on absent addresses, AF/open-drain/clocks verified
+by register dump. The SCL high/low times (`I2CM_SCL*_NS_*` in `hal/gd32/i2cm_core.c`)
+are sized so `fSCL` never exceeds 100/400 kHz even with zero rise time, while
+staying at or above the I2C-bus spec minimums; trim them from a scope capture
+on the carrier.
+
+**Pull-ups.** The I2C3 net has NO pull-ups on the SoM and none on the carrier
+I2C3 segment, so with no pull `PC8`/`PC9` float low (I2C2 `TIMEOUT` /
+`BUS_STUCK`). Production needs external pull-ups (module or carrier). As a
+bench fallback only, `-DBRIDGE_I2CM_INTERNAL_PULLUP=ON` (default OFF) selects
+`GPIO_PUPD_PULLUP` (~40 kOhm internal) on both pads in `pads_af()` /
+`pads_gpio_od()`; that is too weak for 400 kHz or long cables and must not
+ship.
 
 ## Cross-link
 

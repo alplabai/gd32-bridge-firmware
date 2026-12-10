@@ -708,6 +708,12 @@ ZTEST(gd32_bridge_clock_hw, test_switch_is_refused_while_pwm_or_adc_is_active_an
 	zassert_false(bridge_clock_try_hxtal());
 	zassert_equal(bridge_clock_switch_status, BRIDGE_CLOCK_SW_REFUSED_BUSY);
 
+	/* An ADC_READ burst (conversions + DMA in flight) blocks it too. */
+	reset();
+	mock_scn.adc_burst = true;
+	zassert_false(bridge_clock_try_hxtal());
+	zassert_equal(bridge_clock_switch_status, BRIDGE_CLOCK_SW_REFUSED_BUSY);
+
 	/* Started WHILE pending: dropped at the next tick, still nothing touched. */
 	reset();
 	bridge_clock_request_hxtal();

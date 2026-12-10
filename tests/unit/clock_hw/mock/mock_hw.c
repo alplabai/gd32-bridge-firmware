@@ -290,6 +290,10 @@ bool adc_stream_any_active(void)
 {
 	return mock_scn.adc_active;
 }
+bool adc_burst_any_running(void)
+{
+	return mock_scn.adc_burst;
+}
 bool ota_session_active(void)
 {
 	return mock_scn.ota_busy;

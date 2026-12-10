@@ -25,6 +25,7 @@ typedef struct {
 	bool     pwm_active;                 /* pwm_any_claimed() */
 	bool     ota_busy;                   /* ota_session_active() / ota_erase_active() */
 	bool     adc_active;                 /* adc_stream_any_active() */
+	bool     adc_burst;                  /* adc_burst_any_running() */
 	bool     link_busy;                  /* bridge_link_quiet() == false */
 	bool     cyccnt_stalled;             /* DWT->CYCCNT does not advance */
 	uint32_t timer_read_overhead_cycles; /* core cycles burnt inside timer_counter_read() */
