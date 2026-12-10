@@ -138,16 +138,16 @@ extern uint32_t mock_dma_enable_calls, mock_dma_cfg_channel, mock_dma_cfg_number
 #define DMA_PRIORITY_ULTRA_HIGH     0u
 #define DMA_REQUEST_SPI1_RX         0u
 #define DMA_REQUEST_SPI1_TX         0u
-#define GPIOA                       0u
+#define GPIOA                       1u
 #define GPIO_AF_4                   0u
 #define GPIO_AF_5                   0u
-#define GPIOB                       0u
+#define GPIOB                       2u
 #define GPIOC                       0u
 #define GPIO_PIN_14                 (1u << 14)
 #define GPIO_PIN_10                 0u
-#define GPIO_PIN_15                 0u
+#define GPIO_PIN_15                 15u
 #define GPIO_PIN_8                  0u
-#define GPIO_PIN_9                  0u
+#define GPIO_PIN_9                  9u
 /* Distinct values so the ATTN cases can tell the mode / pull / speed apart. */
 #define GPIO_MODE_AF             1u
 #define GPIO_MODE_OUTPUT         2u
@@ -162,13 +162,13 @@ extern uint32_t mock_dma_enable_calls, mock_dma_cfg_channel, mock_dma_cfg_number
 #define I2C0                     0u
 #define I2C_CTL0_I2CEN           0u
 #define I2C_FLAG_TR              0u
-#define I2C_INT_FLAG_ADDSEND     0u
+#define I2C_INT_FLAG_ADDSEND     2u
 #define I2C_INT_FLAG_BERR        0u
 #define I2C_INT_FLAG_NACK        0u
 #define I2C_INT_FLAG_OUERR       0u
-#define I2C_INT_FLAG_RBNE        0u
-#define I2C_INT_FLAG_STPDET      0u
-#define I2C_INT_FLAG_TI          0u
+#define I2C_INT_FLAG_RBNE        1u
+#define I2C_INT_FLAG_STPDET      4u
+#define I2C_INT_FLAG_TI          8u
 #define I2C_INT_FLAG_TIMEOUT     0u
 #define I2C_STAT_BERR            0u
 #define I2C_STAT_LOSTARB         0u

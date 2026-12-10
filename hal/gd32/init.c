@@ -830,11 +830,15 @@ void bridge_hw_init(void)
  * to retire the main loop's __WFI() so bridge_hw_tick() runs.  The
  * watchdog is NEVER fed from here: a wedged main loop would otherwise
  * keep being fed by a healthy tick interrupt.  Strong definition
- * overrides the weak Default_Handler alias in the vendor startup.  The one
- * thing it does besides waking the loop is bump a counter (adc_burst_systick),
- * the burst watchdog's second clock. */
+ * overrides the weak Default_Handler alias in the vendor startup.  Besides
+ * waking the loop it only counts: bridge_systick_count (50 ms periods, read
+ * by the I2C stuck-SDA poll, #315) and adc_burst_systick() (the ADC_READ
+ * burst watchdog's second clock). */
+volatile uint32_t bridge_systick_count; /* 50 ms periods; read by the I2C stuck-SDA poll */
+
 void SysTick_Handler(void)
 {
+	bridge_systick_count++;
 	adc_burst_systick(); /* second clock for the ADC_READ burst watchdog */
 }
 
