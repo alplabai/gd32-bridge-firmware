@@ -70,6 +70,12 @@
 #define OTA_CHUNK_MAX       ((GD32_BRIDGE_MAX_PAYLOAD_BYTES - 5u) & ~(OTA_PROGRAM_GRANULE - 1u))
 _Static_assert(OTA_CHUNK_MAX > 0u && OTA_CHUNK_MAX % OTA_PROGRAM_GRANULE == 0u,
                "chunk_max must be a multiple of the flash program granule");
+/* The OTA wire contract (and tools/gd32-ota-host) is pinned to 56-byte
+ * chunks.  v0.15 widens the SPI frame for BATCH/READ2 only, and
+ * GD32_BRIDGE_MAX_PAYLOAD_BYTES stays the 65-byte base envelope: this
+ * catches anyone who "helpfully" grows it and silently changes the OTA
+ * layout the host paces against. */
+_Static_assert(OTA_CHUNK_MAX == 56u, "OTA_CHUNK_MAX is wire-pinned at 56 bytes");
 
 /* Unit tests pin the final check-and-publish boundary below. Production
  * builds compile this out completely: it is not an OTA wire or HAL seam. */
@@ -629,6 +635,19 @@ bool ota_session_active(void)
 bool ota_erase_active(void)
 {
 	return s_erasing;
+}
+
+/* Read-only twin of ota_boot_init()'s trial decision, for the one caller that
+ * must know BEFORE ota_boot_init() runs (the FWDGT-vs-trial decision in
+ * bridge_hw_init()).  No writes, no self-heal; flash reads only. */
+bool ota_trial_peek(void)
+{
+	if (!ota_fmc_supported()) {
+		return false;
+	}
+	ota_meta_record_t rec;
+	uint32_t          which;
+	return find_running_slot_record(&rec, &which) && (rec.flags & OTA_META_FLAG_TRIAL) != 0u;
 }
 
 bool ota_trial_unconfirmed(void)
@@ -1335,6 +1354,11 @@ __attribute__((weak)) bool ota_erase_active(void)
 }
 
 __attribute__((weak)) bool ota_session_active(void)
+{
+	return false;
+}
+
+bool ota_trial_peek(void)
 {
 	return false;
 }

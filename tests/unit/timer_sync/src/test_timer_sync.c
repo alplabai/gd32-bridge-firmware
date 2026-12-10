@@ -35,6 +35,7 @@ volatile uint32_t mock_timer_ctl0[2];
 volatile uint32_t mock_timer_car[2];
 volatile uint32_t mock_timer_cv[2][4];
 volatile uint32_t mock_primask;
+uint32_t          bridge_core_clock_hz = 216000000u; /* pwm.c derives its prescaler from it */
 
 static unsigned pwm_mutation_calls;
 static unsigned pwm_upg_calls;
@@ -78,6 +79,13 @@ void timer_struct_para_init(timer_parameter_struct *initpara)
 void timer_deinit(uint32_t timer_periph)
 {
 	(void)timer_periph;
+}
+
+void timer_prescaler_config(uint32_t timer_periph, uint16_t prescaler, uint32_t pscreload)
+{
+	(void)timer_periph;
+	(void)prescaler;
+	(void)pscreload;
 }
 
 void timer_init(uint32_t timer_periph, const timer_parameter_struct *initpara)
@@ -240,6 +248,32 @@ static void assert_sync_master_guard(uint8_t master, uint8_t slave, uint8_t pwm_
 	zassert_equal(bridge_hw_pwm_set(pwm_channel, 10000u, 5000u), BRIDGE_HW_OK);
 	zassert_equal(pwm_upg_calls, 0u, "running PWM_SET must not force UPG");
 	zassert_equal(mock_primask, 0u, "running PWM_SET must not retain PRIMASK");
+}
+
+ZTEST(timer_sync, test_pwm_stop_releases_claim_for_sibling_single_pulse)
+{
+	reset_calls();
+	zassert_equal(bridge_hw_pwm_set(0u, 10000u, 5000u), BRIDGE_HW_OK);
+	zassert_equal(bridge_hw_pwm_single_pulse(1u, 5000u), BRIDGE_HW_ERR_BUSY);
+
+	zassert_equal(bridge_hw_pwm_set(0u, 0u, 0u), BRIDGE_HW_OK);
+	zassert_equal(mock_timer_cv[0][0], 0u, "stop parks compare at 0 (idle low)");
+	zassert_equal(mock_timer_car[0], 9u, "stop keeps the shared ARR");
+	zassert_equal(mock_primask, 0u, "stop must restore PRIMASK");
+	zassert_equal(bridge_hw_pwm_single_pulse(1u, 5000u), BRIDGE_HW_OK);
+}
+
+ZTEST(timer_sync, test_pwm_stop_honours_sync_master_guard)
+{
+	reset_calls();
+	zassert_equal(bridge_hw_pwm_set(0u, 10000u, 5000u), BRIDGE_HW_OK);
+	mock_timer_ctl0[0] &= ~TIMER_CTL0_CEN; /* halted */
+	zassert_equal(bridge_hw_timer_sync(0u, 1u, 1u), BRIDGE_HW_OK);
+	pwm_mutation_calls = 0u;
+	zassert_equal(bridge_hw_pwm_set(0u, 0u, 0u), BRIDGE_HW_ERR_BUSY);
+	zassert_equal(pwm_mutation_calls, 0u);
+	/* claim kept: sibling one-shot still refused (BUSY from claim or guard) */
+	zassert_equal(bridge_hw_pwm_single_pulse(1u, 5000u), BRIDGE_HW_ERR_BUSY);
 }
 
 ZTEST(timer_sync, test_pwm_sync_guard_covers_both_pwm_timers)

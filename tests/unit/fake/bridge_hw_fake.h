@@ -77,8 +77,11 @@
 #ifndef GD32_BRIDGE_TEST_FAKE_BRIDGE_HW_FAKE_H
 #define GD32_BRIDGE_TEST_FAKE_BRIDGE_HW_FAKE_H
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+#include "../../../hal/bridge_hw.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -101,6 +104,9 @@ typedef enum {
 	FAKE_FN_ADC_STREAM_BEGIN,
 	FAKE_FN_ADC_STREAM_READ,
 	FAKE_FN_ADC_STREAM_END,
+	FAKE_FN_ADC_STREAM_BEGIN2,
+	FAKE_FN_ADC_STREAM_READ2,
+	FAKE_FN_ATTN_ENABLE,
 	FAKE_FN_ADC_SPECTRUM_READ,
 	FAKE_FN_TRNG_READ,
 	FAKE_FN_TMU_COMPUTE,
@@ -119,6 +125,9 @@ typedef enum {
 	FAKE_FN_ADC_DSP_CHAIN_OPEN,
 	FAKE_FN_ADC_DSP_STAGE_PUSH,
 	FAKE_FN_ADC_DSP_CHAIN_BIND,
+	FAKE_FN_I2CM_CONFIG,
+	FAKE_FN_I2CM_XFER,
+	FAKE_FN_I2CM_RESULT,
 	FAKE_FN_COUNT,
 } bridge_hw_fake_fn_t;
 
@@ -152,6 +161,46 @@ void bridge_hw_fake_set_call_hook(bridge_hw_fake_fn_t        fn,
  * later call returns it until a test resets or re-seeds this fake. */
 void bridge_hw_fake_set_reset_reason(uint8_t reason);
 void bridge_hw_fake_set_da9292_status(uint8_t status);
+
+/* --------------------------------------------------------------- */
+/* v0.15 -- link-feature hardware, BEGIN2/READ2, ATTN                */
+/* --------------------------------------------------------------- */
+
+/* What the fake HAL claims to support.  bridge_hw_fake_reset() makes the
+ * fake look like the gd32 backend (ATTN + ADC_STREAM2 supported, no
+ * debugger attached), so SPI `supported` reads 0x1F; a test wanting the
+ * stub's 0x13 clears both. */
+void bridge_hw_fake_set_link_hw(int attn_supported, int stream2_supported);
+void bridge_hw_fake_set_debugger_attached(int attached);
+
+/* ATTN pin model: the last enable value, how many times bridge_hw_attn_enable
+ * was called, how many quiesce calls were made, and per-stream event
+ * set/clear call counts. */
+int      bridge_hw_fake_attn_enabled(void);
+int      bridge_hw_fake_attn_streams_enabled(void);
+uint32_t bridge_hw_fake_attn_streams_off_calls(void);
+uint32_t bridge_hw_fake_attn_enable_calls(void);
+uint32_t bridge_hw_fake_attn_quiesce_calls(void);
+uint32_t bridge_hw_fake_attn_event_set_calls(uint8_t stream_id);
+uint32_t bridge_hw_fake_attn_event_clear_calls(uint8_t stream_id);
+
+/* BEGIN2: the info the next successful begin2 hands back; the last call's
+ * arguments are captured for assertion. */
+void bridge_hw_fake_begin2_set_info(const bridge_hw_adc_stream2_info_t *info);
+void bridge_hw_fake_begin2_get_last(uint8_t  *stream_id,
+                                    uint8_t  *channel,
+                                    uint32_t *sample_rate_hz,
+                                    uint16_t *watermark);
+
+/* READ2: what the next successful read2 reports.  `got` is clamped to the
+ * caller's max_samples unless `unclamped`; `codes` (up to 255 entries) are
+ * the raw codes handed back, copied. */
+void    bridge_hw_fake_read2_seed(uint32_t        first_index,
+                                  uint32_t        dropped,
+                                  uint8_t         got,
+                                  const uint16_t *codes,
+                                  int             unclamped);
+uint8_t bridge_hw_fake_read2_last_max_samples(void);
 
 /* --------------------------------------------------------------- */
 /* GPIO -- one pad-level word.                                       */
@@ -209,11 +258,18 @@ void bridge_hw_fake_pwm_capture_seed(uint8_t ch, uint32_t period_ns, uint32_t pu
 /* Appends one sample; asserts (via a return-value the caller should
  * check with a plain if, not a zassert -- this header has no ztest
  * dependency) rather than silently dropping on overflow. */
-int  bridge_hw_fake_adc_queue_push(uint16_t mv);
-void bridge_hw_fake_adc_get_last_configure(uint8_t  *channel,
-                                           uint16_t *oversample_ratio,
-                                           uint16_t *sample_cycles,
-                                           uint8_t  *resolution_bits);
+int bridge_hw_fake_adc_queue_push(uint16_t mv);
+/* Asynchronous burst (bridge_hw_adc_read_start): true while armed and not yet
+ * completed or aborted; complete() plays the burst-DMA interrupt, delivering
+ * the queued samples (or `rv` < 0 as the failure) to the callback; abort_count
+ * counts bridge_hw_adc_read_abort calls that cancelled a live burst. */
+bool     bridge_hw_fake_adc_async_inflight(void);
+unsigned bridge_hw_fake_adc_async_abort_count(void);
+void     bridge_hw_fake_adc_async_complete(int rv);
+void     bridge_hw_fake_adc_get_last_configure(uint8_t  *channel,
+                                               uint16_t *oversample_ratio,
+                                               uint16_t *sample_cycles,
+                                               uint8_t  *resolution_bits);
 
 /* --------------------------------------------------------------- */
 /* ADC streaming + spectrum.                                         */
@@ -296,6 +352,28 @@ uint8_t  bridge_hw_fake_se_reset_last_assert(void);
 void bridge_hw_fake_power_mode_get_last_call(uint8_t  *mode,
                                              uint32_t *wake_bitmap,
                                              uint32_t *wake_after_ms);
+
+/* req[1] (POWER_FLAG_*) of the last bridge_hw_power_mode_set() call. */
+uint8_t bridge_hw_fake_power_mode_last_flags(void);
+
+/* --------------------------------------------------------------- */
+/* I2C3 master proxy (v0.17) -- captured last-call arguments, a canned */
+/* result, and the busy flag bridge_hw_i2cm_busy() reports.            */
+/* --------------------------------------------------------------- */
+
+uint16_t bridge_hw_fake_i2cm_last_config_khz(void);
+/* Last XFER's arguments; wdata is copied into @p wdata (>= 60 bytes). */
+void bridge_hw_fake_i2cm_last_xfer(uint8_t *tag,
+                                   uint8_t *addr7,
+                                   uint8_t *wdata,
+                                   uint8_t *wlen,
+                                   uint8_t *rlen);
+/* What the next bridge_hw_i2cm_result() returns (when not forced). */
+void bridge_hw_fake_i2cm_set_result(uint8_t        tag,
+                                    uint8_t        result,
+                                    const uint8_t *rdata,
+                                    uint8_t        nread);
+void bridge_hw_fake_i2cm_set_busy(bool busy);
 
 /* --------------------------------------------------------------- */
 /* DSP chain-open id + stage-push argument capture.                  */

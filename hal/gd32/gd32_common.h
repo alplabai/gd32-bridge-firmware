@@ -97,11 +97,69 @@ typedef struct {
  * INVAL at the call site, anything above the cap is RANGE. */
 #define BRIDGE_ADC_STREAM_RATE_MAX_HZ 100000u
 
-/* Pacing-timer clock.  TIMER5/6 are APB1 basic timers; with APB1 at
- * DIV1 they tick at the full 216 MHz core clock (same base the PWM
- * timers use -- see PWM_TIMER_CLK_HZ).  The silicon validation
- * cross-checks this constant: a wrong base shows up directly as a
- * got-count mismatch over a timed dwell. */
+/* Burst-read state (CMD_ADC_READ), owned by adc.c.  One context per converter,
+ * indexed by dense slot (ADC0..ADC3 -> 0..3); each owns its own burst DMA
+ * channel (BRIDGE_ADC_BURST_DMA_CHANNELS, bridge_board_config.h), so bursts on
+ * different converters run concurrently and only a same-converter request is
+ * BUSY.  Non-static so the host suite can drive the DMA-complete interrupts and
+ * inspect the lifecycle. */
+#define ADC_BURST_COUNT 4u
+
+#define ADC_BURST_IDLE     0u
+#define ADC_BURST_RUNNING  1u /* armed, conversions + DMA in flight      */
+#define ADC_BURST_ABORTING 2u /* being torn down; completion IRQ ignores */
+
+typedef struct {
+	volatile uint8_t state;         /* ADC_BURST_*                                 */
+	uint32_t         periph;        /* converter the burst runs on                 */
+	uint8_t          samples;       /* sequence length == DMA transfer count       */
+	uint16_t         full_scale;    /* code range snapshot, for the mV conversion  */
+	uint32_t         start_cycles;  /* DWT->CYCCNT at the trigger (watchdog)       */
+	uint32_t         start_systick; /* SysTick period count at the trigger         */
+	/* Completion callback (a bridge_hw_adc_read_done_fn).  Declared without that
+	 * typedef so this header stays free of bridge_hw.h. */
+	void (*done)(int rv, const uint16_t *mv, uint8_t samples);
+	uint16_t codes[8]; /* DMA destination: raw right-aligned codes    */
+	uint16_t mv[8];    /* converted result handed to `done`           */
+} adc_burst_t;
+
+extern adc_burst_t adc_burst[ADC_BURST_COUNT]; /* adc.c */
+
+/* Code -> millivolts, ROUNDED to nearest (ties up).  One definition for the
+ * single-shot burst and both stream read paths: truncating the division read
+ * up to 1 mV low on every sample, always in the same direction.  `code` above
+ * `full_scale` is clamped first; the result never exceeds adc_vref_mv. */
+uint16_t adc_code_to_mv(uint32_t code, uint16_t full_scale); /* adc.c, pure */
+
+/* Format record -- see adc.c.  Drop the "this converter already holds the
+ * burst format" claim; the next burst then does the full ADCON-clear
+ * reconfigure + recalibration.  Every path that reprograms a converter behind
+ * the burst's back must call it. */
+void adc_format_invalidate(uint32_t periph); /* adc.c */
+void adc_format_invalidate_all(void);        /* adc.c */
+
+/* Deep-sleep entry (power.c): cancel any burst and distrust every converter's
+ * recorded format, since the part resumes with a gated, possibly reset ADC. */
+void adc_deepsleep_quiesce(void); /* adc.c */
+
+/* SysTick_Handler (init.c): count one 50 ms period for the burst watchdog. */
+void adc_burst_systick(void); /* adc.c */
+
+/* Any ADC_READ burst armed or being torn down (conversions + DMA in flight). */
+bool adc_burst_any_running(void); /* adc.c */
+
+/* Base-level tick (bridge_hw_tick): abort a burst that has been RUNNING longer
+ * than its time bound.  Ages by elapsed DWT cycles, never by call count: the
+ * main loop wakes after every interrupt, not once per SysTick period. */
+void adc_burst_tick(void); /* adc.c */
+
+/* Pacing-timer clock, NOMINAL.  TIMER5/6 are APB1 basic timers; with APB1 at
+ * DIV1 they tick at the core clock (same base the PWM timers use -- see
+ * PWM_TIMER_CLK_HZ).  This is the IRC8M-path value only: the prescalers are
+ * derived from the live core clock (bridge_timer_prescaler() below), because
+ * an HXTAL PLL tuple can land elsewhere (215.04 MHz for 24.576 MHz, see
+ * clock_source.h).  The silicon validation cross-checks the result: a wrong
+ * base shows up directly as a got-count mismatch over a timed dwell. */
 #define BRIDGE_ADC_PACE_CLK_HZ 216000000u
 
 /* gh#149 per-consumer DMA position tracker (see adc_stream_state_t's
@@ -114,12 +172,25 @@ typedef struct {
 } adc_dma_pos_t;
 
 typedef struct {
-	bool     in_use;
-	uint8_t  channel;     /* ADC channel index this stream watches */
-	uint16_t full_scale;  /* (1<<res_bits)-1 snapshot at begin, mv math */
-	uint32_t dma_periph;  /* DMA0 or DMA1                          */
-	uint8_t  dma_channel; /* dma_channel_enum value                */
-	uint32_t pace_timer;  /* TIMER5 (stream 0) or TIMER6 (stream 1) */
+	bool    in_use;
+	uint8_t channel; /* ADC channel index this stream watches */
+	/* v0.15: this stream's raw-ring length (a power of two <= RING_SAMPLES):
+	 * 1024 for a legacy BEGIN stream, adc_stream2_ring_plan() for a BEGIN2 stream with watermark
+	 * W (1024 when W == 0).  The DMA count, the write-index maths, every
+	 * lap-based total and the DSP pump's raw-ring indexing use THIS, not the
+	 * array size.  BEGIN2 streams answer only READ2 (v2 == true); legacy
+	 * streams answer only STREAM_READ. */
+	uint16_t ring_depth;
+	uint16_t watermark; /* BEGIN2 watermark W; 0 = no events */
+	bool     v2;        /* started with BEGIN2 */
+	/* READ2 accounting (hal/gd32/adc_stream2.h): delivered index D (the
+	 * stream-sequence index of the next sample to deliver, mod 2^32). */
+	uint32_t read2_d;
+	bool     read2_undercount; /* the previous READ2 planned a transient-undercount empty read */
+	uint16_t full_scale;       /* (1<<res_bits)-1 snapshot at begin, mv math */
+	uint32_t dma_periph;       /* DMA0 or DMA1                          */
+	uint8_t  dma_channel;      /* dma_channel_enum value                */
+	uint32_t pace_timer;       /* TIMER5 (stream 0) or TIMER6 (stream 1) */
 	uint16_t ring[BRIDGE_ADC_STREAM_RING_SAMPLES];
 	uint16_t read_idx; /* host's consumer cursor                */
 	/* Overrun accounting (adc_stream.c).  lap_count is bumped by the
@@ -182,7 +253,7 @@ typedef struct {
 /* _Static_assert that the sizeof-derived size matches these).        */
 /* ----------------------------------------------------------------- */
 
-#define GPIO_PAD_MAP_COUNT 21u /* _Static_assert against sizeof in gpio.c       */
+#define GPIO_PAD_MAP_COUNT 27u /* _Static_assert against sizeof in gpio.c       */
 /* gpio_pad_map bits whose E1M IO is not routed to the GD32 on the SoM
  * (rev 2625-R2): bit 8 = E1M IO24, driven by the DX-M1 on V2M and
  * unconnected on V2N (gh#298).  Read/write naming one of these bits
@@ -217,6 +288,18 @@ _Static_assert(GPIO_PAD_WL_REG_ON == GPIO_PAD_BT_REG_ON + 1 &&
  * HOST's, not this firmware's: the GD32 only proxies the line; it
  * never takes the bus out of standby on its own. */
 #define GPIO_PAD_CAN_STBY 20u
+/* Bits 21/22 are ordinary E1M pads (IO15 = PB4, IO26 = PC2). */
+#define GPIO_PAD_E1M_IO15 21u
+#define GPIO_PAD_E1M_IO26 22u
+/* Bits 23..26 are sideband, not E1M pads: the camera LDO enables
+ * CAM_EN_LDO0..3 (PC3, PE8, PE7, PE10).
+ * Output-only: hal/gd32/init.c boots them OUTPUT LOW (LDOs off).  Power
+ * policy is the HOST's; the GD32 only proxies a CMD_GPIO_WRITE. */
+#define GPIO_PAD_CAM_EN_LDO0 23u
+#define GPIO_PAD_CAM_EN_LDO3 26u
+_Static_assert(GPIO_PAD_CAM_EN_LDO3 == GPIO_PAD_CAM_EN_LDO0 + 3u &&
+                   GPIO_PAD_CAM_EN_LDO3 + 1u == GPIO_PAD_MAP_COUNT,
+               "gpio_pad_map ends at CAM_EN_LDO3; init.c walks LDO0..LDO3 inclusive");
 _Static_assert(GPIO_PAD_CAN_STBY < GPIO_PAD_MAP_COUNT,
                "GPIO_PAD_CAN_STBY must be in-range -- init.c's boot loop treats it "
                "as a single-bit sideband pad, same posture as BT/WL_REG_ON");
@@ -273,7 +356,10 @@ _Static_assert(GPIO_PAD_CAN_STBY < GPIO_PAD_MAP_COUNT,
 
 /* Handler-residency budget for one CMD_ADC_READ (#135).
  *
- * bridge_hw_adc_read serialises `samples x oversample_ratio` hardware
+ * (History -- this is the residency that motivated the budget.  The SPI link
+ * no longer polls conversions in the ISR; see the end of this comment.)
+ *
+ * bridge_hw_adc_read used to serialise `samples x oversample_ratio` hardware
  * conversions inside a transport ISR, and BOTH multipliers are settable
  * over the wire.  On the HEALTHY path -- no timeout, STATUS_OK -- the
  * wire-legal pair
@@ -317,14 +403,17 @@ _Static_assert(GPIO_PAD_CAN_STBY < GPIO_PAD_MAP_COUNT,
  * So the budget constrains the PRODUCT, not either factor: 256x
  * oversampling stays reachable, just not stacked on a 638-cycle window.
  *
- * The better fix is asynchronous reads -- trigger in the ISR, collect on
- * a later poll, the shape ota_erase_tick() already uses -- but that lets
- * CMD_ADC_READ answer STATUS_BUSY, which is a wire-contract change
- * needing a matching alp-sdk host update.  This bound is the part that
- * can land without one. */
+ * The SPI link no longer holds the handler for this long: its read is armed
+ * in the ISR and finished by the burst DMA-complete interrupt (adc.c), so
+ * this ceiling now bounds how long a burst may occupy the converter and its
+ * burst DMA channel (and how long the blocking I2C read may wait),
+ * not an ISR residency.  It is kept as-is: tightening or dropping it would
+ * change which CMD_ADC_READ requests answer STATUS_OUT_OF_RANGE. */
 #define ADC_READ_ISR_BUDGET_US        1000u
-#define ADC_READ_CONV_HALF_CYCLES_12B 25u               /* 12.5 ADCCK, doubled */
-#define ADC_READ_ADCCK_HZ             (216000000u / 6u) /* ADC_CLK_SYNC_HCLK_DIV6 */
+#define ADC_READ_CONV_HALF_CYCLES_12B 25u /* 12.5 ADCCK, doubled */
+/* Nominal core clock the ADCCK figure and the burst time bounds assume. */
+#define ADC_READ_NOMINAL_CORE_HZ 216000000u
+#define ADC_READ_ADCCK_HZ        (ADC_READ_NOMINAL_CORE_HZ / 6u) /* ADC_CLK_SYNC_HCLK_DIV6 */
 #define ADC_READ_BUDGET_HALF_CYCLES \
 	((uint32_t)((2ull * ADC_READ_ADCCK_HZ * ADC_READ_ISR_BUDGET_US) / 1000000ull))
 
@@ -358,7 +447,7 @@ _Static_assert(GPIO_PAD_CAN_STBY < GPIO_PAD_MAP_COUNT,
  * counter ticks at exactly 1 MHz.  ARR fits edge-aligned periods up
  * to 65.536 ms and center-aligned periods up to 131.070 ms. */
 #define PWM_TIMER_CLK_HZ    216000000u
-#define PWM_TIMER_PRESCALER (216u - 1u) /* 216 MHz -> 1 MHz tick    */
+#define PWM_TIMER_PRESCALER (216u - 1u) /* NOMINAL 216 MHz -> 1 MHz tick; see below */
 #define PWM_TIMER_TICK_NS   1000u       /* 1 us per timer tick      */
 #define PWM_TIMER_ARR_MAX   0xFFFFu     /* 16-bit auto-reload limit */
 
@@ -390,16 +479,30 @@ _Static_assert(PWM_TIMER_CLK_HZ / (PWM_TIMER_PRESCALER + 1u) == 1000000000u / PW
  * checked.
  *
  * `bridge_core_clock_matches` is false when the running clock disagrees
- * with PWM_TIMER_CLK_HZ, i.e. when every PWM period, ADC pacing interval
- * and DWT timestamp this firmware produces is wrong by that ratio.
- * Both are non-static so a bench SWD read can see them without a wire
- * change.  ACTING on the mismatch -- refusing supervised outputs, or
- * deriving PWM_TIMER_PRESCALER from SystemCoreClock at runtime so the
- * timer math self-corrects -- lands in hal/gd32/pwm.c, which open PR #82
- * is rewriting; it is deliberately left to a follow-up rather than
- * conflicting with that work.  Tracked on #127. */
+ * with the SYSCLK the active clock selection is meant to produce
+ * (bridge_clock_core_matches(): 216 MHz on the IRC8M PLL, the table entry
+ * on HXTAL, hal/gd32/clock_source.h) -- e.g. after a failed relock leaves the
+ * part on the bare 8 MHz IRC8M.  The PWM and ADC-pacing prescalers are
+ * derived from bridge_core_clock_hz at run time (bridge_timer_prescaler()
+ * below), so a legitimate non-216 MHz SYSCLK keeps their ticks right; the
+ * 216 MHz literals above are the nominal IRC8M-path values.  Both variables
+ * are non-static so a bench SWD read can see them without a wire change. */
 extern uint32_t bridge_core_clock_hz;      /* init.c */
 extern bool     bridge_core_clock_matches; /* init.c */
+
+/* Timer prescaler field for a `tick_hz` tick from the LIVE core clock
+ * (APB prescalers are DIV1, so the timers run at SYSCLK).  Rounded to the
+ * nearest divider: 215.04 MHz -> /215 -> 1.0002 MHz where the fixed
+ * (216 - 1) would be 0.44% slow.  A timer programmed BEFORE a core-clock
+ * change keeps its old prescaler, which is why the host-requested HXTAL
+ * switch (bridge_clock_try_hxtal) is REFUSED while any PWM channel or ADC
+ * stream is active, and re-programs the idle PWM timers (pwm_timers_resync)
+ * once it succeeds; the ADC pacing is re-derived per stream. */
+static inline uint32_t bridge_timer_prescaler(uint32_t tick_hz)
+{
+	const uint32_t div = (bridge_core_clock_hz + tick_hz / 2u) / tick_hz;
+	return (div != 0u ? div : 1u) - 1u;
+}
 
 /* power.c: re-select the PLL after a Deep-sleep exit (gh#12); false on timeout. */
 bool bridge_clock_restore_after_deepsleep(void);
@@ -407,6 +510,13 @@ bool bridge_clock_restore_after_deepsleep(void);
 /* ----------------------------------------------------------------- */
 /* Shared tables (defined in the TU named per line).                  */
 /* ----------------------------------------------------------------- */
+
+/* I2C3 master proxy (v0.17, i2cm.c): init at bridge_hw_init(), job pump at
+ * base level from bridge_hw_tick() (never a transport ISR), wake hook from
+ * the Deep-sleep exit in power.c. */
+void bridge_hw_i2cm_init(void);
+void bridge_hw_i2cm_tick(void);
+void bridge_hw_i2cm_wake(void);
 
 extern const gd32_gpio_pad_t gpio_pad_map[GPIO_PAD_MAP_COUNT];   /* gpio.c */
 extern bool                  gpio_is_output[GPIO_PAD_MAP_COUNT]; /* gpio.c */
@@ -444,7 +554,10 @@ extern bool                vref_ok;                              /* vref.c */
 bool trng_start(void);       /* trng.c */
 bool trng_poll_ready(void);  /* trng.c */
 bool vref_ready_check(void); /* vref.c, ISR-safe: only notes a late lock */
-void vref_late_tick(void);   /* vref.c, base level: measure + publish vref_ok */
+/* vref.c: a late VREFRDY was noted and the base-level re-measure has not run
+ * yet, so adc_vref_mv may still change (BEGIN2 answers NOT_READY meanwhile). */
+bool vref_remeasure_pending_get(void);
+void vref_late_tick(void); /* vref.c, base level: measure + publish vref_ok */
 /* Boot-only sequence: reset all converters, set the two shared clock domains
  * once (ADC0 covers ADC0/1/2; ADC3 covers itself), then initialise each
  * converter.  Request paths must use adc_periph_restore() instead so a
@@ -457,6 +570,9 @@ extern uint16_t adc_vref_mv;                                  /* adc.c */
 uint16_t        adc_vref_mv_from_code(uint32_t vrefint_code); /* adc.c, pure */
 bool            adc_vref_measure(void);              /* adc.c, boot / base level, ADC0 claimed */
 bool            adc_periph_restore(uint32_t periph); /* adc.c */
+/* DMAMUX request id for a converter (DMA_REQUEST_ADCn); adc.c.  Returned as
+ * uint32_t so this header stays free of the vendor device header. */
+uint32_t adc_dma_request_id(uint32_t periph); /* adc.c */
 
 /* Bounded RSTCLB/CLB calibration cycle (UM Rev1.2 17.4.1, p.424-425),
  * shared with the stream path: any ADCON toggle invalidates the
@@ -471,14 +587,28 @@ bool adc_calibrate_bounded(uint32_t periph); /* adc.c */
  * adc_apply_conv_format programs a channel's cached resolution +
  * oversample into the ADC (caller MUST hold the converter disabled --
  * DRES/OVSAMPCTL only latch with ADCON == 0). */
-uint16_t adc_full_scale_for_bits(uint8_t bits);                   /* adc.c */
+uint16_t adc_full_scale_for_bits(uint8_t bits); /* adc.c */
+/* The oversample ratio the converter really runs for `channel`: the cached
+ * ratio floored to a power of two in [1, 256].  The ADC_READ residency budget
+ * and the BEGIN2 conversion-time check both use it. */
+uint16_t adc_effective_ratio(uint8_t channel);                    /* adc.c */
 void     adc_apply_conv_format(uint32_t periph, uint8_t channel); /* adc.c */
 void     qenc_channel_init(const gd32_qenc_t *e);                 /* qenc.c */
 void     pwm_timer_init(uint32_t periph);                         /* pwm.c */
-void     pwm_channel_init(const gd32_pwm_ch_t *ch);               /* pwm.c */
-void     pwm_channel_claim(uint8_t channel);                      /* pwm.c */
-void     pwm_channel_release(uint8_t channel);                    /* pwm.c */
-void     se_reset_init(void);                                     /* se_reset.c */
+void     pwm_timers_resync(void); /* pwm.c: re-derive prescalers after a clock switch */
+void     pwm_channel_init(const gd32_pwm_ch_t *ch); /* pwm.c */
+bool     pwm_any_claimed(void);                /* pwm.c: a continuous output or capture is live */
+bool     adc_stream_any_active(void);          /* adc_stream.c */
+bool     bridge_link_quiet(void);              /* power.c: CS high, no I2C txn / pending edge */
+void     pwm_channel_claim(uint8_t channel);   /* pwm.c */
+void     pwm_channel_release(uint8_t channel); /* pwm.c */
+void     se_reset_init(void);                  /* se_reset.c */
+
+/* Low-power gate queries (power.c): true while the feature is live. */
+bool bridge_adc_streams_active(void); /* adc_stream.c */
+bool bridge_pwm_claims_active(void);  /* pwm.c */
+bool bridge_dac_driven(void);         /* dac.c */
+bool bridge_hw_i2cm_busy(void);       /* i2cm proxy job live; weak idle default in power.c */
 
 /* Per-timer CAR shadow-promotion tracking (pwm_capture.c owns the
  * state; see the comment above pwm_capture_active_car).  pwm.c calls

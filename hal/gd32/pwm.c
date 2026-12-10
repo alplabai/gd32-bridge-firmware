@@ -68,6 +68,17 @@ _Static_assert(sizeof(pwm_channels) / sizeof(pwm_channels[0]) == PWM_CHANNEL_COU
  * never a software echo of its own request (silicon lesson 2026-06-04:
  * a cache echo "verified" PWM for weeks while the pads were idle). */
 
+/* Re-derive the 1 us prescaler from the live core clock after a successful
+ * HXTAL switch (215.04 MHz -> /215; the boot value /216 would run 0.44% slow).
+ * Both timers are idle: the switch is refused while any PWM channel is claimed. */
+void pwm_timers_resync(void)
+{
+	timer_prescaler_config(
+	    TIMER0, (uint16_t)bridge_timer_prescaler(1000000u), TIMER_PSC_RELOAD_NOW);
+	timer_prescaler_config(
+	    TIMER7, (uint16_t)bridge_timer_prescaler(1000000u), TIMER_PSC_RELOAD_NOW);
+}
+
 /* Per-timer init.  Called once per peripheral from bridge_hw_init();
  * Advanced timers need timer_primary_output_config(ENABLE) before any
  * output pin actually drives (vs basic timers, where the channel
@@ -76,7 +87,7 @@ void pwm_timer_init(uint32_t periph)
 {
 	timer_parameter_struct ip;
 	timer_struct_para_init(&ip);
-	ip.prescaler         = (uint16_t)PWM_TIMER_PRESCALER;
+	ip.prescaler         = (uint16_t)bridge_timer_prescaler(1000000u); /* 1 us tick */
 	ip.alignedmode       = TIMER_COUNTER_EDGE;
 	ip.counterdirection  = TIMER_COUNTER_UP;
 	ip.period            = PWM_TIMER_ARR_MAX; /* 65.5 ms default; per-set */
@@ -191,6 +202,11 @@ static volatile uint8_t pwm_align_mode[2];
  * must not alter them while any sibling owns the same timer. */
 static volatile uint8_t pwm_timer_claims[2];
 
+bool bridge_pwm_claims_active(void)
+{
+	return (pwm_timer_claims[0] | pwm_timer_claims[1]) != 0u;
+}
+
 /* TIMER base -> pwm_align_mode index. */
 static uint8_t pwm_timer_index(uint32_t periph)
 {
@@ -201,6 +217,11 @@ static uint8_t pwm_timer_index(uint32_t periph)
 	 * the cast is a no-op at runtime, added only to satisfy the warning
 	 * (#109 TODO). */
 	return (uint8_t)((periph == TIMER0) ? 0u : 1u);
+}
+
+bool pwm_any_claimed(void)
+{
+	return (pwm_timer_claims[0] | pwm_timer_claims[1]) != 0u;
 }
 
 void pwm_channel_claim(uint8_t channel)
@@ -349,6 +370,25 @@ int pwm_apply_counter_values(uint8_t channel, uint32_t arr, uint32_t compare)
 	                            * CEN after a prior single-pulse left it
 	                            * clear (#8) */
 	if (!was_running) bridge_irq_unlock(sync_guard);
+	return BRIDGE_HW_OK;
+}
+
+/* PWM_SET period 0: release the channel.  Compare 0 in PWM0 holds the pad at
+ * its idle low level (the boot default); the shared ARR is kept as-is so
+ * sibling channels keep their period.  Going through
+ * pwm_apply_counter_values reuses its TIMER_SYNC master guard (BUSY, no state
+ * change), PRIMASK locking, OPM/PWM1 leftover clear and the forced transfer
+ * a one-shot-halted timer needs, then the claim is dropped so a sibling
+ * bridge_hw_pwm_single_pulse is allowed again.
+ * ponytail: the counter keeps running after the last release (pad stays low);
+ * single_pulse halts it itself when it takes over the timer. */
+int pwm_channel_stop(uint8_t channel)
+{
+	if (channel >= PWM_CHANNEL_COUNT) return BRIDGE_HW_ERR_RANGE;
+	const uint32_t car = TIMER_CAR(pwm_channels[channel].periph) & PWM_TIMER_ARR_MAX;
+	const int      rv  = pwm_apply_counter_values(channel, car, 0u);
+	if (rv != BRIDGE_HW_OK) return rv;
+	pwm_channel_release(channel);
 	return BRIDGE_HW_OK;
 }
 

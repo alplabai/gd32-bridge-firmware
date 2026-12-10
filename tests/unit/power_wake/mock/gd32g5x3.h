@@ -24,6 +24,7 @@ typedef enum { ERROR = 0, SUCCESS = !ERROR } ErrStatus;
 #define RTC_FLAG_WT        40u
 #define RTC_INT_WAKEUP     41u
 #define EXTI_19            50u
+#define EXTI_31            53u
 #define EXTI_INTERRUPT     51u
 #define EXTI_TRIG_RISING   52u
 #define RTC_WKUP_IRQn      3
@@ -121,6 +122,10 @@ extern int      mock_trial_unconfirmed;
 /* Deep-sleep entry observations (mode 2). */
 extern uint32_t mock_deepsleep_entries, mock_i2c_disables, mock_i2c_inits,
     mock_primask_at_deepsleep;
+/* ADC burst/format quiesce (adc.c): calls so far, and the count seen when the
+ * deep-sleep entry executed. */
+extern unsigned   mock_adc_quiesce_calls, mock_adc_quiesce_calls_at_deepsleep;
+void              adc_deepsleep_quiesce(void);
 extern FlagStatus mock_i2c_busy;
 /* Race injection (gh#12 review): CS pin level, per-IRQ NVIC pending bits, and
  * hooks fired inside the pre-lock settle window (fwdgt_counter_reload) and
@@ -133,12 +138,36 @@ extern void (*mock_on_settle)(void);
 extern void (*mock_on_i2c_disable)(void);
 extern uint32_t mock_i2c_enables, mock_rtc_disables, mock_rtc_flag_clears, mock_exti19_clears;
 extern uint32_t mock_seq, mock_seq_clock_restore, mock_seq_i2c_init, mock_seq_rtc_disable;
+/* The HXTAL hooks around the Deep-sleep clock (hal/gd32/clock_hw.c is not linked). */
+extern int      mock_hxtal_source, mock_hxtal_relock_ok;
+extern uint32_t mock_pre_deepsleeps, mock_relock_prepares, mock_seq_pre_deepsleep,
+    mock_seq_relock_prepare, mock_ctl_pllen_at_relock_prepare, mock_seq_deepsleep,
+    mock_relock_noops;
 extern int      mock_i2c_init_rc;
+extern uint32_t mock_i2cm_wakes; /* bridge_hw_i2cm_wake() calls (I2C3 proxy) */
 void            i2c_enable(uint32_t periph);
 /* gh#257: 0 = rcu_rtc_clock_config() never ran, 1 = every call ran with
  * interrupts masked, -1 = some call ran unmasked.  Never reset: the call
  * is latched inside power.c, so it happens once per process. */
 extern int mock_rtc_clock_config_saw_irq_masked;
+
+/* DWT cycle counter: the mock advances it on every read. */
+typedef struct {
+	uint32_t CYCCNT;
+} mock_dwt_t;
+extern mock_dwt_t mock_dwt;
+#define DWT (&mock_dwt)
+
+/* Activity the Deep-sleep / Standby BUSY gate samples. */
+extern int mock_act_adc, mock_act_pwm, mock_act_dac, mock_act_ota;
+/* EXTI_PD0 the mock deep-sleep leaves behind (the wake source). */
+extern uint32_t mock_pd0_on_wake;
+extern uint32_t mock_exti31_enables, mock_exti31_disables, mock_wake_mode_sets,
+    mock_i2c_init_wake_mode;
+extern int mock_i2c_wake_mode;
+extern int mock_reply_undrained, mock_i2c_reply_undrained, mock_act_i2cm;
+/* Runs once inside spi_slave_reply_undrained(): lands an ISR event mid-tick. */
+extern void (*mock_on_reply_check)(void);
 
 void mock_power_reset(void);
 
@@ -158,6 +187,7 @@ void       pmu_to_standbymode(void);
 void       rtc_flag_clear(uint32_t flag);
 void       rtc_interrupt_enable(uint32_t interrupt);
 void       exti_flag_clear(uint32_t linex);
+void       exti_interrupt_disable(uint32_t linex);
 void       exti_init(uint32_t linex, uint32_t mode, uint32_t trig_type);
 void       exti_interrupt_flag_clear(uint32_t linex);
 void       nvic_irq_enable(int32_t nvic_irq, uint8_t pre_priority, uint8_t sub_priority);

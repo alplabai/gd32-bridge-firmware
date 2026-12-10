@@ -53,6 +53,10 @@ int bridge_hw_pwm_get(uint8_t channel, uint32_t *period_ns, uint32_t *duty_ns)
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
 
+/* BRIDGE_HW_STUB_NO_ADC drops the ADC entry points so a host test can link this
+ * stub for the non-ADC bridge_hw_* while linking the real hal/gd32/adc*.c
+ * (tests/unit adc_e2e, via stub_no_adc.c); never defined in a firmware build. */
+#ifndef BRIDGE_HW_STUB_NO_ADC
 int bridge_hw_adc_read(uint8_t channel, uint8_t samples, uint16_t *mv)
 {
 	(void)channel;
@@ -61,6 +65,24 @@ int bridge_hw_adc_read(uint8_t channel, uint8_t samples, uint16_t *mv)
 	}
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
+#endif
+
+#ifndef BRIDGE_HW_STUB_NO_ADC
+int bridge_hw_adc_read_start(uint8_t channel, uint8_t samples, bridge_hw_adc_read_done_fn done)
+{
+	(void)channel;
+	(void)samples;
+	(void)done;
+	return BRIDGE_HW_ERR_NOTIMPL;
+}
+#endif
+
+#ifndef BRIDGE_HW_STUB_NO_ADC
+void bridge_hw_adc_read_abort(bridge_hw_adc_read_done_fn done)
+{
+	(void)done;
+}
+#endif
 
 int bridge_hw_pwm_configure(uint8_t  channel,
                             uint8_t  align_mode,
@@ -74,6 +96,7 @@ int bridge_hw_pwm_configure(uint8_t  channel,
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
 
+#ifndef BRIDGE_HW_STUB_NO_ADC
 int bridge_hw_adc_configure(uint8_t  channel,
                             uint16_t oversample_ratio,
                             uint16_t sample_cycles,
@@ -85,7 +108,9 @@ int bridge_hw_adc_configure(uint8_t  channel,
 	(void)resolution_bits;
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
+#endif
 
+#ifndef BRIDGE_HW_STUB_NO_ADC
 int bridge_hw_adc_stream_begin(uint8_t stream_id, uint8_t channel, uint32_t sample_rate_hz)
 {
 	(void)stream_id;
@@ -93,7 +118,9 @@ int bridge_hw_adc_stream_begin(uint8_t stream_id, uint8_t channel, uint32_t samp
 	(void)sample_rate_hz;
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
+#endif
 
+#ifndef BRIDGE_HW_STUB_NO_ADC
 int bridge_hw_adc_stream_read(uint8_t   stream_id,
                               uint8_t   max_samples,
                               uint8_t  *got_samples,
@@ -105,13 +132,47 @@ int bridge_hw_adc_stream_read(uint8_t   stream_id,
 	if (got_samples != 0) *got_samples = 0u;
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
+#endif
+
+#ifndef BRIDGE_HW_STUB_NO_ADC
+int bridge_hw_adc_stream_begin2(uint8_t                       stream_id,
+                                uint8_t                       channel,
+                                uint32_t                      sample_rate_hz,
+                                uint16_t                      watermark,
+                                bridge_hw_adc_stream2_info_t *info)
+{
+	(void)stream_id;
+	(void)channel;
+	(void)sample_rate_hz;
+	(void)watermark;
+	(void)info;
+	return BRIDGE_HW_ERR_NOTIMPL;
+}
+
+int bridge_hw_adc_stream_read2(uint8_t   stream_id,
+                               uint8_t   max_samples,
+                               uint32_t *first_index,
+                               uint32_t *dropped,
+                               uint8_t  *got,
+                               uint8_t  *codes_le)
+{
+	(void)stream_id;
+	(void)max_samples;
+	(void)codes_le;
+	if (first_index != 0) *first_index = 0u;
+	if (dropped != 0) *dropped = 0u;
+	if (got != 0) *got = 0u;
+	return BRIDGE_HW_ERR_NOTIMPL;
+}
 
 int bridge_hw_adc_stream_end(uint8_t stream_id)
 {
 	(void)stream_id;
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
+#endif
 
+#ifndef BRIDGE_HW_STUB_NO_ADC
 int bridge_hw_adc_spectrum_read(uint8_t   stream_id,
                                 uint16_t  bin_offset,
                                 uint8_t   max_bins,
@@ -129,6 +190,7 @@ int bridge_hw_adc_spectrum_read(uint8_t   stream_id,
 	if (got_bins_out != 0) *got_bins_out = 0u;
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
+#endif
 
 int bridge_hw_trng_read(uint8_t *dest, size_t len)
 {
@@ -243,8 +305,12 @@ int bridge_hw_timer_sync(uint8_t master, uint8_t slave, uint8_t mode)
 /* v0.5 (§2B.3) -- system power-mode set                             */
 /* --------------------------------------------------------------- */
 
-int bridge_hw_power_mode_set(uint8_t mode, uint32_t wake_bitmap, uint32_t wake_after_ms)
+int bridge_hw_power_mode_set(uint8_t  mode,
+                             uint32_t wake_bitmap,
+                             uint32_t wake_after_ms,
+                             uint8_t  flags)
 {
+	(void)flags;
 	(void)mode;
 	(void)wake_bitmap;
 	(void)wake_after_ms;
@@ -252,15 +318,56 @@ int bridge_hw_power_mode_set(uint8_t mode, uint32_t wake_bitmap, uint32_t wake_a
 }
 
 /* --------------------------------------------------------------- */
+/* v0.17 -- I2C3 master proxy                                        */
+/* --------------------------------------------------------------- */
+
+int bridge_hw_i2cm_config(uint16_t bus_khz)
+{
+	(void)bus_khz;
+	return BRIDGE_HW_ERR_NOTIMPL;
+}
+
+int bridge_hw_i2cm_xfer(uint8_t        tag,
+                        uint8_t        addr7,
+                        const uint8_t *wdata,
+                        uint8_t        wlen,
+                        uint8_t        rlen)
+{
+	(void)tag;
+	(void)addr7;
+	(void)wdata;
+	(void)wlen;
+	(void)rlen;
+	return BRIDGE_HW_ERR_NOTIMPL;
+}
+
+int bridge_hw_i2cm_result(uint8_t *tag, uint8_t *result, uint8_t *nread, uint8_t *rdata)
+{
+	(void)tag;
+	(void)result;
+	(void)nread;
+	(void)rdata;
+	return BRIDGE_HW_ERR_NOTIMPL;
+}
+
+bool bridge_hw_i2cm_busy(void)
+{
+	return false;
+}
+
+/* --------------------------------------------------------------- */
 /* v0.5 (§2B wave-2) -- chunked DSP-chain upload                     */
 /* --------------------------------------------------------------- */
 
+#ifndef BRIDGE_HW_STUB_NO_ADC
 int bridge_hw_adc_dsp_chain_open(uint8_t *chain_id)
 {
 	if (chain_id != 0) *chain_id = 0u;
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
+#endif
 
+#ifndef BRIDGE_HW_STUB_NO_ADC
 int bridge_hw_adc_dsp_stage_push(uint8_t        chain_id,
                                  uint8_t        stage_index,
                                  uint8_t        kind,
@@ -278,10 +385,56 @@ int bridge_hw_adc_dsp_stage_push(uint8_t        chain_id,
 	(void)chunk_data_len;
 	return BRIDGE_HW_ERR_NOTIMPL;
 }
+#endif
 
+#ifndef BRIDGE_HW_STUB_NO_ADC
 int bridge_hw_adc_dsp_chain_bind(uint8_t chain_id, uint8_t stream_id)
 {
 	(void)chain_id;
 	(void)stream_id;
 	return BRIDGE_HW_ERR_NOTIMPL;
+}
+#endif
+
+/* v0.15 link-feature hardware: no ATTN pin, no streaming ADC, no debug unit. */
+bool bridge_hw_attn_supported(void)
+{
+	return false;
+}
+
+#ifndef BRIDGE_HW_STUB_NO_ADC
+bool bridge_hw_adc_stream2_supported(void)
+{
+	return false;
+}
+#endif
+
+bool bridge_hw_debugger_attached(void)
+{
+	return false;
+}
+
+int bridge_hw_attn_enable(bool enable)
+{
+	(void)enable;
+	return BRIDGE_HW_ERR_NOTIMPL;
+}
+
+void bridge_hw_attn_event_set(uint8_t stream_id)
+{
+	(void)stream_id;
+}
+
+void bridge_hw_attn_streams_enable(bool enable)
+{
+	(void)enable;
+}
+
+void bridge_hw_attn_event_clear(uint8_t stream_id)
+{
+	(void)stream_id;
+}
+
+void bridge_hw_attn_quiesce(void)
+{
 }
