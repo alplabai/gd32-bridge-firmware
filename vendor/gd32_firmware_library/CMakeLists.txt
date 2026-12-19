@@ -71,10 +71,13 @@ target_include_directories(gd32_firmware_library PUBLIC
     ${_GD32_CMSIS}/GD/GD32G5x3/Include
     ${_GD32_STDPER}/Include)
 
+# Must match gd32_firmware_target() in the top-level CMakeLists.txt: hard- and
+# soft-float objects do not link together (#353).
 target_compile_options(gd32_firmware_library PRIVATE
     -mcpu=cortex-m33
     -mthumb
-    -mfloat-abi=soft
+    -mfpu=fpv5-sp-d16
+    -mfloat-abi=hard
     -ffunction-sections
     -fdata-sections
     -Wno-unused-parameter

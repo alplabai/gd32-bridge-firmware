@@ -266,7 +266,7 @@ add_custom_target(gd32-build-id
     BYPRODUCTS ${GD32_BRIDGE_BUILD_ID_HEADER_DIR}/gd32_bridge_build_id.h
     COMMENT "Baking gd32-bridge build-id (version + git sha)")
 
-# Common per-target config: Cortex-M33 + thumb + soft-float, the build-id
+# Common per-target config: Cortex-M33 + thumb + hard-float, the build-id
 # header, includes, the vendor lib + .hex/.bin emission (gd32 backend only;
 # the stub backend has no Reset_Handler so objcopy of a sectionless ELF
 # fails).  Literal output paths sidestep a $<TARGET_FILE:> GENERATE-step
@@ -312,12 +312,22 @@ function(gd32_firmware_target tgt linker_script)
     # CMAKE_C_FLAGS: CMake places target_compile_options after
     # CMAKE_<LANG>_FLAGS on the command line, and gcc honours the last -O
     # given.
+    #
+    # Hard-float (#353): the GD32G553's Cortex-M33 has the single-precision
+    # FPv5 FPU, so float maths runs as VFP instructions instead of libgcc
+    # soft-float calls, and float arguments travel in s0-s15.  The vendor
+    # library wrapper (vendor/gd32_firmware_library/CMakeLists.txt) MUST use
+    # the same -mfpu/-mfloat-abi: hard- and soft-float objects do not link
+    # together.  The bootloader goes through this same function and links the
+    # same gd32_firmware_library archive, so it is hard-float too.  The FPU is
+    # switched on by the vendor SystemInit() (CPACR CP10/CP11) before any
+    # compiled C runs; see the patch in vendor/gd32_firmware_library/patches/.
     target_compile_options(${tgt} PRIVATE
-        -mcpu=cortex-m33 -mthumb -mfloat-abi=soft -Os
+        -mcpu=cortex-m33 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -Os
         -ffunction-sections -fdata-sections
         -Wall -Wextra -Wshadow -Wpedantic -Wconversion -Werror)
     target_link_options(${tgt} PRIVATE
-        -mcpu=cortex-m33 -mthumb -mfloat-abi=soft
+        -mcpu=cortex-m33 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard
         -Wl,--gc-sections -nostartfiles -T${linker_script})
     if(BRIDGE_HAL_BACKEND STREQUAL "gd32")
         target_link_libraries(${tgt} PRIVATE gd32_firmware_library)

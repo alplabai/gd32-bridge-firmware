@@ -145,8 +145,9 @@
  *     toolchain/arm-none-eabi.cmake handles the rest).
  *   - the GigaDevice firmware-library tree fetched (tools/fetch_gd32_library.sh; see
  *     the note at the top of this file).
- *   - Cortex-M33 + Thumb + soft-float ABI (matches the GigaDevice
- *     library's compile flags).
+ *   - Cortex-M33 + Thumb + hard-float ABI (-mfpu=fpv5-sp-d16
+ *     -mfloat-abi=hard, #353; must match the GigaDevice library's compile
+ *     flags in vendor/gd32_firmware_library/CMakeLists.txt).
  *
  * Layout note (2026-06-05): this backend was split move-only into per-peripheral TUs under hal/gd32/ (fw v0.2.8 refactor); this file owns boot bring-up + board-level reads, shared tables/helpers are declared in gd32_common.h.
  */

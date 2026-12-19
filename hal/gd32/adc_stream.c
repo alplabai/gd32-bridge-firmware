@@ -1849,9 +1849,10 @@ static void adc_dsp_pump_fft(uint8_t sid)
 
 	while (avail-- > 0) {
 		/* Capture the raw code under the session lease, then perform the
-		 * soft-float conversion with interrupts enabled. The production
-		 * build lowers it to __aeabi_ui2f/__aeabi_fdiv calls, which are far
-		 * too long for the bridge's short PRIMASK sections. */
+		 * float conversion with interrupts enabled. The build is hard-float
+		 * since #353, so it is a few VFP instructions rather than the old
+		 * __aeabi_ui2f/__aeabi_fdiv calls, but it still stays out of the
+		 * bridge's short PRIMASK sections. */
 		uint32_t irq_state = bridge_irq_lock();
 		if (!adc_dsp_owner_live_locked(&adc_dsp_fft_owner, (int8_t)sid, s, true)) {
 			bridge_irq_unlock(irq_state);
