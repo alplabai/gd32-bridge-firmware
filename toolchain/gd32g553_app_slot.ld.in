@@ -69,7 +69,10 @@ SECTIONS
     ASSERT(__bridge_compiled_app_slot_base == ORIGIN(FLASH),
            "BRIDGE_APP_SLOT_BASE does not match linker FLASH origin")
 
-    __stack_size = DEFINED(__stack_size) ? __stack_size : 2K;
+    /* 3K, not the vendor template's 2K: the hard-float build (#353) adds
+     * extended FP exception frames to the worst nesting chain; budget in
+     * hal/gd32/init.c bridge_hw_init(). */
+    __stack_size = DEFINED(__stack_size) ? __stack_size : 3K;
     __heap_size  = DEFINED(__heap_size)  ? __heap_size  : 1K;
 
     .vectors :

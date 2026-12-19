@@ -30,8 +30,9 @@
  *     only).
  *
  * Apart from that fail-closed TCMSRAM policy, the vendor file's structure
- * -- section ordering, alignment rules, `__stack_size` / `__heap_size`
- * defaults, GROUP() of newlib archives -- is preserved so the runtime
+ * -- section ordering, alignment rules, the `__heap_size` default, GROUP()
+ * of newlib archives -- is preserved (the `__stack_size` default is raised
+ * to 3K, see below) so the runtime
  * semantics match anything built against the vendor's own templates.
  */
 
@@ -46,7 +47,10 @@ ENTRY(Reset_Handler)
 
 SECTIONS
 {
-    __stack_size = DEFINED(__stack_size) ? __stack_size : 2K;
+    /* 3K, not the vendor template's 2K: the hard-float build (#353) adds
+     * extended FP exception frames to the worst nesting chain; budget in
+     * hal/gd32/init.c bridge_hw_init(). */
+    __stack_size = DEFINED(__stack_size) ? __stack_size : 3K;
     __heap_size  = DEFINED(__heap_size)  ? __heap_size  : 1K;
 
     /* Cortex-M vector table.  First word is the initial stack-pointer

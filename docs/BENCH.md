@@ -169,7 +169,7 @@ merge #59 before this passes.
 ## Phase 1 — boot mechanics, on their own
 
 Nothing in this phase should be combined with another change in the same
-flash cycle. Each of the three needs to be individually attributable if the
+flash cycle. Each entry needs to be individually attributable if the
 part fails to come back up.
 
 ### 1.1 — `jump_to_slot()` MSP-then-branch ordering (#90 / issue #14)
@@ -282,6 +282,57 @@ the default.
 **Brick risk:** yes, for the same reason as 1.1/1.2 — `-Os` changes the
 generated instruction stream on `boot_main.c` and the RAM-resident FMC
 routines. Recovery: bench SWD probe.
+
+### 1.4 — hard-float images, mixed-ABI hand-off, FP under ISR load (#353)
+
+**Proves:** that the hard-float build (`-mfpu=fpv5-sp-d16 -mfloat-abi=hard`)
+boots in every bootloader/slot pairing a field part can hold during an OTA
+roll-out, and that float code stays correct when interrupts preempt it. The
+build-side evidence (VFP ABI tags, no VFP instruction before the
+`SystemInit()` CPACR write + ISB, `tools/check_fpu_enable.py`) is
+disassembly only.
+
+**Procedure, run only after 1.1-1.3 pass.** "Old" means images built from
+the last soft-float commit (`e882d1a`); "new" means this tree.
+1. **(a) New bootloader + old soft-float slot.** Flash the new
+   `gd32-bootloader` and an old `gd32-bridge-slot-a`. Power-cycle and
+   confirm the slot answers `CMD_PING` over SPI and I2C. Over SWD, halt and
+   read the backup-register fault record (Phase 10): it must be empty.
+2. **(b) Old soft-float bootloader + new slot.** Flash an old
+   `gd32-bootloader` and a new `gd32-bridge-slot-a`. Power-cycle and confirm
+   `CMD_PING`. Then run one float path (`CMD_TMU_COMPUTE` SIN, as in Phase 8)
+   and confirm a correct reply. If the FPU were not enabled this faults
+   (UsageFault NOCP, escalated to HardFault) and the fault record shows it.
+3. In both pairings, set a breakpoint on the slot's `Reset_Handler` and read
+   `CONTROL` over SWD: bit 2 (FPCA) must be 0. Step past `SystemInit()` and
+   read CPACR at `0xE000ED88`: it must be `0x00F00000`.
+4. **(c) FP path under ISR load.** On the new bootloader + new slot, bind an
+   FFT chain with a WINDOW (Hann) stage to an ADC stream fed by the DAC0
+   loopback, and keep `CMD_ADC_SPECTRUM_READ` running while the host
+   drives back-to-back SPI frames (CS-EXTI, prio 1) and I2C transactions
+   (I2C EV, prio 2) with `CMD_BATCH` + `CMD_TMU_COMPUTE` at the maximum rate
+   the host sustains, for at least 10 minutes. Compare the peak bin and its
+   magnitude against the same capture on the old soft-float slot.
+5. Repeat 4 on slot B.
+
+**PASS:** every pairing boots and answers; FPCA is 0 and CPACR is
+`0x00F00000` at the points in step 3; under load, no fault record, no
+watchdog reset, no wrong TMU reply, and the spectrum peak lands in the same
+bin with a magnitude within 1 LSB of the soft-float capture (bit-exact
+equality is not expected: the hard-float build fuses multiply-adds; the
+1 LSB band is a starting tolerance, not a derived one).
+
+**FAIL:** a pairing that does not boot; a NOCP UsageFault or HardFault
+record; a TMU or spectrum result that differs beyond the tolerance only
+under interrupt load (FP context corrupted by an ISR); an MSPLIM stack fault
+(the 3K budget in `hal/gd32/init.c` is wrong).
+
+**Falsifies:** that lazy FP stacking alone keeps float state safe across
+this firmware's ISR nesting, and that the bootloader hand-off is
+ABI-independent.
+
+**Brick risk:** yes for step 1 and step 2, which replace the bootloader.
+Recovery: bench SWD probe.
 
 ---
 

@@ -82,3 +82,13 @@ target_compile_options(gd32_firmware_library PRIVATE
     -fdata-sections
     -Wno-unused-parameter
     -Wno-misleading-indentation)
+
+# SystemInit() is the code that turns the FPU on (CPACR CP10/CP11), and it
+# runs from Reset_Handler before that.  -mgeneral-regs-only forbids the
+# compiler from using an FP register anywhere in this file (not even as a
+# spill slot), so no VFP instruction can execute before the enable by
+# construction rather than by codegen luck.  The ABI tag stays "VFP
+# registers", so it links with the rest of the hard-float image; nothing in
+# this file takes or returns a float.  tools/check_fpu_enable.py checks the
+# linked images.
+set_source_files_properties(${_GD32_SYSTEM_C} PROPERTIES COMPILE_OPTIONS -mgeneral-regs-only)

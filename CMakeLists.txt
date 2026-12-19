@@ -320,8 +320,11 @@ function(gd32_firmware_target tgt linker_script)
     # the same -mfpu/-mfloat-abi: hard- and soft-float objects do not link
     # together.  The bootloader goes through this same function and links the
     # same gd32_firmware_library archive, so it is hard-float too.  The FPU is
-    # switched on by the vendor SystemInit() (CPACR CP10/CP11) before any
-    # compiled C runs; see the patch in vendor/gd32_firmware_library/patches/.
+    # switched on at the top of the vendor SystemInit() (CPACR CP10/CP11, then
+    # DSB+ISB from the patch in vendor/gd32_firmware_library/patches/).
+    # SystemInit() is itself compiled C, so the wrapper builds that one file
+    # with -mgeneral-regs-only: nothing before the enable can use an FP
+    # register.  tools/check_fpu_enable.py checks this in the linked images.
     target_compile_options(${tgt} PRIVATE
         -mcpu=cortex-m33 -mthumb -mfpu=fpv5-sp-d16 -mfloat-abi=hard -Os
         -ffunction-sections -fdata-sections

@@ -491,6 +491,17 @@ jobs:
             build-gd32/gd32-bridge-slot-b.elf \
             build-gd32-flash/gd32-bridge.elf
 
+      # Hard-float (#353): the FPU is off at reset and SystemInit() turns it
+      # on, so any VFP instruction in Reset_Handler, or in SystemInit before
+      # its ISB, faults before main().  Disassemble every real image.
+      - name: verify no FP instruction runs before the FPU enable
+        run: |
+          python3 tools/check_fpu_enable.py \
+            build-gd32/gd32-bootloader.elf \
+            build-gd32/gd32-bridge-slot-a.elf \
+            build-gd32/gd32-bridge-slot-b.elf \
+            build-gd32-flash/gd32-bridge.elf
+
       # Mutate the generated slot-A length back past 0x08040000 and prove
       # the production linker assertion rejects it.  A/B address ranges can
       # remain disjoint while slot A still crosses into slot B's physical
