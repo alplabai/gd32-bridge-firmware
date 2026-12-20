@@ -15,9 +15,10 @@
  *   symbol: bridge_timing_stats   (see docs/timing-stats.md for the layout)
  *
  * Only transactions that decode, pass the request CRC and reach
- * protocol_dispatch() are recorded.  Zero only offsets 0x08..0x4B over SWD
- * to restart the measurement, keeping magic/layout (count == 0 means "no
- * sample yet").
+ * protocol_dispatch() are recorded.  The gd32 backend also folds per-sample
+ * cycles for the ADC DSP pump and READ2 (hal/gd32/adc_stream.c).  Zero only
+ * offsets 0x08..0x6B over SWD to restart the measurement, keeping
+ * magic/layout (count == 0 means "no sample yet").
  */
 #ifndef GD32_BRIDGE_TIMING_STATS_H
 #define GD32_BRIDGE_TIMING_STATS_H
@@ -29,7 +30,7 @@
 #define TS_ONLY(...) __VA_ARGS__
 
 #define TIMING_STATS_MAGIC  0x41545354u /* "TSTA" little-endian */
-#define TIMING_STATS_LAYOUT 1u
+#define TIMING_STATS_LAYOUT 2u          /* 2: adds adc_pump_sample + adc_read2_sample */
 
 /* One accumulator: 16 bytes.  min/max/last are DWT cycles. */
 typedef struct {
@@ -39,7 +40,8 @@ typedef struct {
 	uint32_t max;
 } timing_stat_t;
 
-/* 8-byte header + 4 x 16-byte stats + cmd_last = 76 bytes, no padding. */
+/* 8-byte header + 4 x 16-byte stats + cmd_last + 2 x 16-byte stats = 108 bytes,
+ * no padding.  The layout-1 fields keep their offsets; layout 2 appends. */
 typedef struct {
 	uint32_t      magic;  /* TIMING_STATS_MAGIC once initialised          */
 	uint32_t      layout; /* TIMING_STATS_LAYOUT                          */
@@ -48,6 +50,12 @@ typedef struct {
 	timing_stat_t reply_stage;
 	timing_stat_t total;
 	uint32_t      cmd_last; /* opcode of the most recent recorded request */
+	/* gd32 backend ADC paths (hal/gd32/adc_stream.c), cycles PER SAMPLE:
+	 * one FIR/IIR pump batch's FAC loop, and one READ2 copy loop, each
+	 * divided by the samples it handled.  A batch or read with no samples
+	 * records nothing. */
+	timing_stat_t adc_pump_sample;
+	timing_stat_t adc_read2_sample;
 } bridge_timing_stats_t;
 
 extern bridge_timing_stats_t bridge_timing_stats;
@@ -69,6 +77,10 @@ void timing_stat_add(timing_stat_t *s, uint32_t cycles);
  * crc0/crc1 bracket the request CRC check, disp1 follows protocol_dispatch,
  * end follows stage_reply.  total = end - the last CS-edge mark. */
 void timing_stats_record(uint32_t crc0, uint32_t crc1, uint32_t disp1, uint32_t end, uint8_t cmd);
+
+/* Fold (t1 - t0) / samples into `s` (wrap-safe, truncating); samples == 0
+ * records nothing. */
+void timing_stats_record_per_sample(timing_stat_t *s, uint32_t t0, uint32_t t1, uint32_t samples);
 
 #else
 

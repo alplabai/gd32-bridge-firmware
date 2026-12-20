@@ -79,10 +79,12 @@ option(BRIDGE_OTA_PARTITIONED "Arm the OTA Path-A flash path (HIL-gated)" OFF)
 # `bridge_spi_reinit_stats` over SWD.  Default OFF: the always-reset behaviour, the silicon-validated one.
 option(BRIDGE_SPI_FAST_REINIT "Skip SPI reset at CS rising when SPI_STAT proves it idle (bench-unvalidated)" OFF)
 
-# Opt-in DWT cycle-counter stats for the SPI round trip (issue #104): per
-# transaction cycles for request CRC / protocol_dispatch / reply stage / CS-edge
-# to reply-staged, in the RAM struct `bridge_timing_stats` (layout:
-# docs/timing-stats.md).  OFF adds no code and no data to the image.
+# Opt-in DWT cycle-counter stats (issues #104, #353): per SPI transaction,
+# cycles for request CRC / protocol_dispatch / reply stage / CS-edge to
+# reply-staged; and on the gd32 backend, cycles per sample for one ADC DSP pump
+# batch (adc_pump_sample) and one READ2 copy loop (adc_read2_sample).  All in
+# the RAM struct `bridge_timing_stats` (layout: docs/timing-stats.md).  OFF adds
+# no code and no data to the image.
 # System clock: the part boots on the IRC8M 216 MHz PLL.  With HXTAL compiled
 # in (default) it can move to an external clock on OSCIN (5L35023B SE2, HXTAL
 # bypass) when the host asks (bridge_clock_try_hxtal(), hal/gd32/clock_hw.c),
@@ -96,7 +98,7 @@ option(BRIDGE_CLOCK_HXTAL "Allow switching to the external clock on OSCIN (HXTAL
 option(BRIDGE_CLOCK_HXTAL_AT_BOOT "Attempt the HXTAL switch at boot (SE2 correct from POR only)" OFF)
 
 option(BRIDGE_I2CM_INTERNAL_PULLUP "Bench-only: internal ~40k pull-up on I2C3 PC8/PC9 (production needs external pull-ups)" OFF)
-option(BRIDGE_TIMING_STATS "Record SPI round-trip DWT cycle stats in RAM (bench only)" OFF)
+option(BRIDGE_TIMING_STATS "Record SPI round-trip and ADC pump/READ2 per-sample DWT cycle stats in RAM (bench only)" OFF)
 if(BRIDGE_TIMING_STATS)
     list(APPEND GD32_BRIDGE_SOURCES src/timing_stats.c)
 endif()
@@ -149,6 +151,13 @@ elseif(BRIDGE_HAL_BACKEND STREQUAL "gd32")
         hal/fmc_ota.c
         hal/gd32_libc_stubs.c
     )
+    # adc_stream.c only: -fno-math-errno lets the FFT magnitude's
+    # __builtin_sqrtf compile to an inline vsqrt.f32 instead of a call to
+    # newlib's sqrtf, which -Os keeps so that a negative argument could set
+    # errno.  Nothing in this firmware reads errno, and the argument is
+    # re*re + im*im, never negative.  The flag only drops the errno side
+    # effect: the result of every math call is unchanged.
+    set_source_files_properties(hal/gd32/adc_stream.c PROPERTIES COMPILE_OPTIONS -fno-math-errno)
     # -Wno-conversion override for hal/gd32/pwm.c (#109) deleted here: #82
     # lands the one-line cast in pwm_timer_index() that was the only site
     # -Wconversion flagged, so this source needs no override any more and

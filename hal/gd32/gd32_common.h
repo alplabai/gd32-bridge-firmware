@@ -174,7 +174,9 @@ typedef struct {
 typedef struct {
 	bool    in_use;
 	uint8_t channel; /* ADC channel index this stream watches */
-	/* v0.15: this stream's raw-ring length (a power of two <= RING_SAMPLES):
+	/* v0.15: this stream's raw-ring length (a power of two <= RING_SAMPLES,
+	 * checked at begin by adc_stream2_ring_depth_valid(): every ring index
+	 * wraps with `& (ring_depth - 1)`):
 	 * 1024 for a legacy BEGIN stream, adc_stream2_ring_plan() for a BEGIN2 stream with watermark
 	 * W (1024 when W == 0).  The DMA count, the write-index maths, every
 	 * lap-based total and the DSP pump's raw-ring indexing use THIS, not the

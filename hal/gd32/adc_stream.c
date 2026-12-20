@@ -20,14 +20,37 @@
 #include "adc_stream2.h"
 #include "bridge_board_config.h"
 #include "bridge_critical.h"
+#include "fac_inline.h"
 #include "gd32_common.h"
 #include "protocol.h" /* the wire-side stream constants asserted below */
+#include "timing_stats.h"
 
 /* The protocol layer validates BEGIN2 against its own copies of these. */
 _Static_assert(BRIDGE_ADC_STREAM_RATE_MAX_HZ == GD32_BRIDGE_ADC_STREAM2_RATE_MAX_HZ,
                "BEGIN2's rate ceiling (protocol.h) must match the HAL's");
 _Static_assert(BRIDGE_ADC_STREAM_COUNT == GD32_BRIDGE_ADC_STREAM_COUNT,
                "stream count (protocol.h) must match the HAL's");
+
+/* Ring index wrap.  Every ring index below wraps with a mask, not `%`: the
+ * per-sample loops otherwise pay a udiv for a runtime `% ring_depth`.  A mask
+ * equals the modulo only for a power-of-two length, so the processed ring's
+ * compile-time length is asserted here and a raw ring's runtime ring_depth is
+ * checked by adc_stream2_ring_depth_valid() at stream begin, before it is
+ * stored. */
+_Static_assert(BRIDGE_ADC_STREAM_RING_SAMPLES != 0u &&
+                   (BRIDGE_ADC_STREAM_RING_SAMPLES & (BRIDGE_ADC_STREAM_RING_SAMPLES - 1u)) == 0u,
+               "BRIDGE_ADC_STREAM_RING_SAMPLES must be a power of two (ring indices wrap by mask)");
+_Static_assert(BRIDGE_ADC_STREAM_RING_SAMPLES <= 0xFFFFu,
+               "ring_depth is a uint16_t and must hold the whole ring");
+
+#define ADC_STREAM_PROC_RING_MASK ((uint32_t)BRIDGE_ADC_STREAM_RING_SAMPLES - 1u)
+
+/* `v % s->ring_depth` for the power-of-two ring_depth begin stored. */
+__attribute__((always_inline)) static inline uint32_t
+adc_stream_ring_wrap(const adc_stream_state_t *s, uint32_t v)
+{
+	return v & ((uint32_t)s->ring_depth - 1u);
+}
 
 /* Stream slots; layout + sizing doc in gd32_common.h. */
 adc_stream_state_t adc_streams[BRIDGE_ADC_STREAM_COUNT];
@@ -276,6 +299,10 @@ static int adc_stream_begin_common(uint8_t                       stream_id,
 			return BRIDGE_HW_ERR_RANGE;
 		}
 	}
+	/* Every raw-ring index wraps by mask (adc_stream_ring_wrap): refuse a depth
+	 * that is not a power of two, or does not fit the ring array, with the same
+	 * RANGE answer as a plan the ring cannot hold. */
+	if (!adc_stream2_ring_depth_valid(ring_depth)) return BRIDGE_HW_ERR_RANGE;
 	if (v2) {
 		/* Every timing constant here assumes the 216 MHz core clock. */
 		if (!bridge_core_clock_matches) return BRIDGE_HW_ERR_IO;
@@ -612,7 +639,7 @@ static bool adc_stream_rovf_recover_and_reanchor(adc_stream_state_t *s, const gd
 	const uint16_t w        = adc_stream_write_index(s);
 	s->rd_pos.valid         = false;
 	s->pump_pos.valid       = false;
-	s->read_idx             = (uint16_t)(w % s->ring_depth);
+	s->read_idx             = (uint16_t)adc_stream_ring_wrap(s, w);
 	s->total_read           = s->lap_count * s->ring_depth + (uint32_t)w;
 	s->pump_raw_read        = s->total_read;
 	return recal_ok;
@@ -687,7 +714,7 @@ int bridge_hw_adc_stream_read(uint8_t   stream_id,
 		const uint16_t pavail = (uint16_t)pbacklog;
 		const uint16_t emit   = (pavail < max_samples) ? pavail : max_samples;
 		for (uint16_t i = 0u; i < emit; ++i) {
-			mv[i] = adc_code_to_mv(s->proc_ring[s->proc_read % BRIDGE_ADC_STREAM_RING_SAMPLES],
+			mv[i] = adc_code_to_mv(s->proc_ring[s->proc_read & ADC_STREAM_PROC_RING_MASK],
 			                       s->full_scale);
 			s->proc_read++;
 		}
@@ -729,7 +756,7 @@ int bridge_hw_adc_stream_read(uint8_t   stream_id,
 	     * fresh, gap-free samples; answer BUSY so the host learns
 	     * samples were lost (alp-sdk docs/gd32-bridge-protocol.md §3.10: ring
 	     * overrun -> STATUS_BUSY, "poll faster"). */
-		s->read_idx   = (uint16_t)(total_written % s->ring_depth);
+		s->read_idx   = (uint16_t)adc_stream_ring_wrap(s, total_written);
 		s->total_read = total_written;
 		return BRIDGE_HW_ERR_BUSY;
 	}
@@ -738,7 +765,7 @@ int bridge_hw_adc_stream_read(uint8_t   stream_id,
 	uint16_t to_emit = (avail < max_samples) ? avail : max_samples;
 	for (uint16_t i = 0u; i < to_emit; ++i) {
 		mv[i]       = adc_code_to_mv(s->ring[s->read_idx], s->full_scale);
-		s->read_idx = (uint16_t)((s->read_idx + 1u) % s->ring_depth);
+		s->read_idx = (uint16_t)adc_stream_ring_wrap(s, s->read_idx + 1u);
 	}
 	s->total_read += to_emit;
 	*got_samples = (uint8_t)to_emit;
@@ -815,13 +842,16 @@ int bridge_hw_adc_stream_read2(uint8_t   stream_id,
 		               false,
 		               &plan);
 		s->proc_read += plan.skip;
+		TS_ONLY(const uint32_t ts_copy0 = timing_stats_now();)
 		for (uint32_t i = 0u; i < plan.got; ++i) {
-			uint32_t code = s->proc_ring[s->proc_read % BRIDGE_ADC_STREAM_RING_SAMPLES];
+			uint32_t code = s->proc_ring[s->proc_read & ADC_STREAM_PROC_RING_MASK];
 			if (code > s->full_scale) code = s->full_scale;
 			codes_le[2u * i]      = (uint8_t)(code & 0xFFu);
 			codes_le[2u * i + 1u] = (uint8_t)((code >> 8) & 0xFFu);
 			s->proc_read++;
 		}
+		TS_ONLY(timing_stats_record_per_sample(
+		            &bridge_timing_stats.adc_read2_sample, ts_copy0, timing_stats_now(), plan.got);)
 	} else {
 		/* Raw DMA ring: the same exact total-written-vs-read accounting the
 		 * legacy read uses (gh#149 coalescing recovery included), now against
@@ -835,17 +865,22 @@ int bridge_hw_adc_stream_read2(uint8_t   stream_id,
 			 * index comes from the SAME total_written as total_read (ring_depth
 			 * is a power of two), not from a second DMA counter read that a
 			 * reload could have moved. */
-			s->read_idx   = (uint16_t)(total_written & (uint32_t)(s->ring_depth - 1u));
+			s->read_idx   = (uint16_t)adc_stream_ring_wrap(s, total_written);
 			s->total_read = total_written;
 		} else {
-			uint32_t idx = ((uint32_t)s->read_idx + (plan.skip % s->ring_depth)) % s->ring_depth;
+			TS_ONLY(const uint32_t ts_copy0 = timing_stats_now();)
+			uint32_t idx =
+			    adc_stream_ring_wrap(s, (uint32_t)s->read_idx + adc_stream_ring_wrap(s, plan.skip));
 			for (uint32_t i = 0u; i < plan.got; ++i) {
 				uint32_t code = s->ring[idx];
 				if (code > s->full_scale) code = s->full_scale;
 				codes_le[2u * i]      = (uint8_t)(code & 0xFFu);
 				codes_le[2u * i + 1u] = (uint8_t)((code >> 8) & 0xFFu);
-				idx                   = (idx + 1u) % s->ring_depth;
+				idx                   = adc_stream_ring_wrap(s, idx + 1u);
 			}
+			TS_ONLY(
+			    timing_stats_record_per_sample(
+			        &bridge_timing_stats.adc_read2_sample, ts_copy0, timing_stats_now(), plan.got);)
 			s->read_idx = (uint16_t)idx;
 			s->total_read += plan.skip + plan.got;
 		}
@@ -1529,15 +1564,21 @@ static void adc_dsp_pump_stream(uint8_t sid)
 		 * word per write), so out[] can fill before the batch does: stop
 		 * feeding when it is full, and never drain past its capacity.  Any
 		 * word left in Y stays queued in order and is drained by the next
-		 * batch; nothing is dropped or overflowed. */
+		 * batch; nothing is dropped or overflowed.
+		 *
+		 * The per-sample FAC accesses use fac_inline.h: the same registers
+		 * and access order as the vendor fac_flag_get() /
+		 * fac_fixed_data_write() / fac_fixed_data_read(), without a call
+		 * per access. */
+		TS_ONLY(const uint32_t ts_batch0 = timing_stats_now();)
 		for (; used < batch && n_out < ADC_DSP_PUMP_LOCK_BATCH; ++used) {
 			/* FAC input saturated: leave the sample in the ring for the
 			 * next tick instead of consuming it un-filtered (gh#18 A23). */
-			if (fac_flag_get(FAC_FLAG_X0BFF) == SET) {
+			if (fac_flag_get_inline(FAC_FLAG_X0BFF) == SET) {
 				stalled = true;
 				break;
 			}
-			const uint16_t ridx = (uint16_t)(raw_read % s->ring_depth);
+			const uint16_t ridx = (uint16_t)adc_stream_ring_wrap(s, raw_read);
 			const uint16_t code = (uint16_t)(s->ring[ridx] & 0x0FFFu); /* 12-bit raw ring word */
 			raw_read++;
 
@@ -1548,21 +1589,21 @@ static void adc_dsp_pump_stream(uint8_t sid)
 			 * mid-scale-centred swing back onto the unipolar code plane
 			 * WITHOUT discarding the negative half. */
 			const int16_t x = (int16_t)(((int32_t)code - mid) << shift);
-			fac_fixed_data_write(x);
+			fac_fixed_data_write_inline(x);
 
 			/* gh#306: drain every ready output word (YBEF == RESET means Y
 			 * is NOT empty), not one per write -- a primed/backed-up Y
 			 * otherwise never catches up.  Bounded: Y is 32 deep, Y
 			 * threshold 1, and out[] capacity. */
 			for (uint8_t drain = 0u; drain < 32u && n_out < ADC_DSP_PUMP_LOCK_BATCH &&
-			                         fac_flag_get(FAC_FLAG_YBEF) == RESET;
+			                         fac_flag_get_inline(FAC_FLAG_YBEF) == RESET;
 			     ++drain) {
 				/* Re-bias the signed q1.15 output back onto the unipolar
 				 * code plane.  Swings beyond one code half-range clip
 				 * here; genuine FAC saturation is flagged via dsp_sat
 				 * below, so a railed series is never reported as
 				 * STATUS_OK. */
-				int32_t c = (((int32_t)fac_fixed_data_read()) >> shift) + mid;
+				int32_t c = (((int32_t)fac_fixed_data_read_inline()) >> shift) + mid;
 				if (c < 0) c = 0;
 				if (c > (int32_t)s->full_scale) c = (int32_t)s->full_scale;
 				/* gh#35: poll the FAC's sticky error flags (UM p.1515
@@ -1573,19 +1614,24 @@ static void adc_dsp_pump_stream(uint8_t sid)
 				 * the transports.  Either flag means the served stream
 				 * contains railed values: mark it sticky so stream_read
 				 * stops answering STATUS_OK. */
-				if (SET == fac_flag_get(FAC_FLAG_STEF) || SET == fac_flag_get(FAC_FLAG_GSTEF)) {
+				if (SET == fac_flag_get_inline(FAC_FLAG_STEF) ||
+				    SET == fac_flag_get_inline(FAC_FLAG_GSTEF)) {
 					sat = true;
 				}
 				out[n_out++] = (uint16_t)c;
 			}
 		}
+		TS_ONLY(timing_stats_record_per_sample(&bridge_timing_stats.adc_pump_sample,
+		                                       ts_batch0,
+		                                       timing_stats_now(),
+		                                       (uint32_t)used);)
 
 		const uint32_t commit_state = bridge_irq_lock();
 		const bool     live = adc_dsp_owner_live_locked(&adc_dsp_fac_owner, transitional, s, false);
 		if (live) {
 			uint32_t proc_wr = s->proc_write;
 			for (uint32_t i = 0u; i < n_out; ++i)
-				s->proc_ring[(proc_wr + i) % BRIDGE_ADC_STREAM_RING_SAMPLES] = out[i];
+				s->proc_ring[(proc_wr + i) & ADC_STREAM_PROC_RING_MASK] = out[i];
 			s->pump_raw_read = raw_read;
 			s->proc_write    = proc_wr + n_out;
 			if (sat) s->dsp_sat = true;
@@ -1858,7 +1904,7 @@ static void adc_dsp_pump_fft(uint8_t sid)
 			bridge_irq_unlock(irq_state);
 			return;
 		}
-		const uint16_t ridx = (uint16_t)(s->pump_raw_read % s->ring_depth);
+		const uint16_t ridx = (uint16_t)adc_stream_ring_wrap(s, s->pump_raw_read);
 		const uint16_t code = (uint16_t)(s->ring[ridx] & 0x0FFFu);
 		bridge_irq_unlock(irq_state);
 		const float sample = (float)code / 4096.0f;

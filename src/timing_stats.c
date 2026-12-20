@@ -74,4 +74,10 @@ void timing_stats_record(uint32_t crc0, uint32_t crc1, uint32_t disp1, uint32_t 
 	t->cmd_last = cmd;
 }
 
+void timing_stats_record_per_sample(timing_stat_t *s, uint32_t t0, uint32_t t1, uint32_t samples)
+{
+	if (samples == 0u) return;
+	timing_stat_add(s, (t1 - t0) / samples);
+}
+
 #endif /* BRIDGE_TIMING_STATS */

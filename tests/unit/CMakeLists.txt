@@ -486,6 +486,56 @@ target_compile_options(test_adc_seq PRIVATE ${TEST_FLAGS})
 target_link_libraries(test_adc_seq PRIVATE ztest_shim m)
 add_test(NAME adc_seq COMMAND test_adc_seq)
 
+# --- adc_seq_timing: the same suite with -DBRIDGE_TIMING_STATS ---------------
+# The per-sample DSP pump and READ2 counters live in adc_stream.c behind
+# TS_ONLY().  Building the whole adc_seq suite again with the option on proves
+# the instrumented build behaves the same, and runs the one case
+# (#ifdef BRIDGE_TIMING_STATS) that checks the two counters record.
+add_executable(test_adc_seq_timing
+    adc_seq/src/test_adc_seq.c
+    adc_seq/mock/mock_gd32.c
+    ${FW}/hal/gd32/adc.c
+    ${FW}/hal/gd32/adc_stream.c
+    ${FW}/hal/gd32/adc_stream2.c
+    ${FW}/hal/gd32/vref.c
+    ${FW}/hal/gd32/adc_dsp_chain.c
+    ${FW}/src/timing_stats.c
+)
+target_include_directories(test_adc_seq_timing PRIVATE
+    ${FW}/hal
+    ${FW}/hal/gd32
+    ${FW}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/adc_seq/mock
+)
+target_compile_definitions(test_adc_seq_timing PRIVATE BRIDGE_TIMING_STATS=1)
+target_compile_options(test_adc_seq_timing PRIVATE ${TEST_FLAGS})
+target_link_libraries(test_adc_seq_timing PRIVATE ztest_shim m)
+add_test(NAME adc_seq_timing COMMAND test_adc_seq_timing)
+
+# Both adc_seq builds link non-PIE.  adc_stream.c hands the FFT block its input
+# buffer as a uint32_t address (the vendor fft_parameter_struct field).  In a
+# non-PIE Linux host executable that address fits in 32 bits, so the mock's
+# mock_fft_real_addr is a usable pointer and the FFT pump wrap test can read
+# what the pump fed the transform.  The test asserts the image is below 4 GiB
+# before it dereferences the address.
+include(CheckPIESupported)
+check_pie_supported(LANGUAGES C)
+set_target_properties(test_adc_seq test_adc_seq_timing PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+
+# --- fac_inline: hal/gd32/fac_inline.h against stand-in FAC registers --------
+# The adc_seq mock routes the pump's inline FAC helpers through its
+# vendor-named functions (it models the Y buffer), so the helpers' own bodies
+# are compiled here, unchanged, over host variables with the vendor macros'
+# types and widths (fac_inline/regs/gd32g5x3.h).
+add_executable(test_fac_inline fac_inline/src/test_fac_inline.c)
+target_include_directories(test_fac_inline PRIVATE
+    ${FW}/hal/gd32
+    ${CMAKE_CURRENT_SOURCE_DIR}/fac_inline/regs
+)
+target_compile_options(test_fac_inline PRIVATE ${TEST_FLAGS})
+target_link_libraries(test_fac_inline PRIVATE ztest_shim)
+add_test(NAME fac_inline COMMAND test_fac_inline)
+
 # --- adc_e2e: CMD_ADC_READ over SPI through the REAL transport + protocol + adc.c --
 #
 # adc_seq tests adc.c against hand-built callbacks; adc_burst_reply tests
