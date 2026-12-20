@@ -20,6 +20,7 @@
 #include "adc_stream2.h"
 #include "bridge_board_config.h"
 #include "bridge_critical.h"
+#include "fac_inline.h"
 #include "gd32_common.h"
 #include "protocol.h" /* the wire-side stream constants asserted below */
 #include "timing_stats.h"
@@ -1537,12 +1538,17 @@ static void adc_dsp_pump_stream(uint8_t sid)
 		 * word per write), so out[] can fill before the batch does: stop
 		 * feeding when it is full, and never drain past its capacity.  Any
 		 * word left in Y stays queued in order and is drained by the next
-		 * batch; nothing is dropped or overflowed. */
+		 * batch; nothing is dropped or overflowed.
+		 *
+		 * The per-sample FAC accesses use fac_inline.h: the same registers
+		 * and access order as the vendor fac_flag_get() /
+		 * fac_fixed_data_write() / fac_fixed_data_read(), without a call
+		 * per access. */
 		TS_ONLY(const uint32_t ts_batch0 = timing_stats_now();)
 		for (; used < batch && n_out < ADC_DSP_PUMP_LOCK_BATCH; ++used) {
 			/* FAC input saturated: leave the sample in the ring for the
 			 * next tick instead of consuming it un-filtered (gh#18 A23). */
-			if (fac_flag_get(FAC_FLAG_X0BFF) == SET) {
+			if (fac_flag_get_inline(FAC_FLAG_X0BFF) == SET) {
 				stalled = true;
 				break;
 			}
@@ -1557,21 +1563,21 @@ static void adc_dsp_pump_stream(uint8_t sid)
 			 * mid-scale-centred swing back onto the unipolar code plane
 			 * WITHOUT discarding the negative half. */
 			const int16_t x = (int16_t)(((int32_t)code - mid) << shift);
-			fac_fixed_data_write(x);
+			fac_fixed_data_write_inline(x);
 
 			/* gh#306: drain every ready output word (YBEF == RESET means Y
 			 * is NOT empty), not one per write -- a primed/backed-up Y
 			 * otherwise never catches up.  Bounded: Y is 32 deep, Y
 			 * threshold 1, and out[] capacity. */
 			for (uint8_t drain = 0u; drain < 32u && n_out < ADC_DSP_PUMP_LOCK_BATCH &&
-			                         fac_flag_get(FAC_FLAG_YBEF) == RESET;
+			                         fac_flag_get_inline(FAC_FLAG_YBEF) == RESET;
 			     ++drain) {
 				/* Re-bias the signed q1.15 output back onto the unipolar
 				 * code plane.  Swings beyond one code half-range clip
 				 * here; genuine FAC saturation is flagged via dsp_sat
 				 * below, so a railed series is never reported as
 				 * STATUS_OK. */
-				int32_t c = (((int32_t)fac_fixed_data_read()) >> shift) + mid;
+				int32_t c = (((int32_t)fac_fixed_data_read_inline()) >> shift) + mid;
 				if (c < 0) c = 0;
 				if (c > (int32_t)s->full_scale) c = (int32_t)s->full_scale;
 				/* gh#35: poll the FAC's sticky error flags (UM p.1515
@@ -1582,7 +1588,8 @@ static void adc_dsp_pump_stream(uint8_t sid)
 				 * the transports.  Either flag means the served stream
 				 * contains railed values: mark it sticky so stream_read
 				 * stops answering STATUS_OK. */
-				if (SET == fac_flag_get(FAC_FLAG_STEF) || SET == fac_flag_get(FAC_FLAG_GSTEF)) {
+				if (SET == fac_flag_get_inline(FAC_FLAG_STEF) ||
+				    SET == fac_flag_get_inline(FAC_FLAG_GSTEF)) {
 					sat = true;
 				}
 				out[n_out++] = (uint16_t)c;

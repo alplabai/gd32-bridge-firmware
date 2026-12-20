@@ -512,6 +512,20 @@ target_compile_options(test_adc_seq_timing PRIVATE ${TEST_FLAGS})
 target_link_libraries(test_adc_seq_timing PRIVATE ztest_shim m)
 add_test(NAME adc_seq_timing COMMAND test_adc_seq_timing)
 
+# --- fac_inline: hal/gd32/fac_inline.h against stand-in FAC registers --------
+# The adc_seq mock routes the pump's inline FAC helpers through its
+# vendor-named functions (it models the Y buffer), so the helpers' own bodies
+# are compiled here, unchanged, over host variables with the vendor macros'
+# types and widths (fac_inline/regs/gd32g5x3.h).
+add_executable(test_fac_inline fac_inline/src/test_fac_inline.c)
+target_include_directories(test_fac_inline PRIVATE
+    ${FW}/hal/gd32
+    ${CMAKE_CURRENT_SOURCE_DIR}/fac_inline/regs
+)
+target_compile_options(test_fac_inline PRIVATE ${TEST_FLAGS})
+target_link_libraries(test_fac_inline PRIVATE ztest_shim)
+add_test(NAME fac_inline COMMAND test_fac_inline)
+
 # --- adc_e2e: CMD_ADC_READ over SPI through the REAL transport + protocol + adc.c --
 #
 # adc_seq tests adc.c against hand-built callbacks; adc_burst_reply tests

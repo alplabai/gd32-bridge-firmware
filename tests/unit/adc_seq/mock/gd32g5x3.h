@@ -452,6 +452,27 @@ void       fac_stop(void);
 void       fac_fixed_data_write(int16_t data);
 int16_t    fac_fixed_data_read(void);
 FlagStatus fac_flag_get(uint32_t flag);
+
+/* hal/gd32/fac_inline.h replaces the three FAC data-plane calls in the pump
+ * with direct FAC_STAT / FAC_WDATA_INT / FAC_RDATA_INT accesses.  A store to
+ * a plain variable cannot drive this mock's Y-buffer model, so the mock claims
+ * that header's include guard and routes the same helper names through the
+ * vendor-named functions above.  Each real helper is the vendor function's
+ * body, so routing through the vendor function is the same behaviour. */
+#define GD32_BRIDGE_HAL_GD32_FAC_INLINE_H
+static inline FlagStatus fac_flag_get_inline(uint32_t flag)
+{
+	return fac_flag_get(flag);
+}
+static inline void fac_fixed_data_write_inline(int16_t data)
+{
+	fac_fixed_data_write(data);
+}
+static inline int16_t fac_fixed_data_read_inline(void)
+{
+	return fac_fixed_data_read();
+}
+
 /* Raise FAC_FLAG_X0BFF once `writes` more fac_fixed_data_write() calls have run. */
 void mock_fac_set_write_hook_after(uint32_t writes);
 void mock_fac_set_init_hook(mock_dsp_init_hook_t hook);
