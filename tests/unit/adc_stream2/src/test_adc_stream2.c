@@ -9,7 +9,8 @@
  *     u32 wrap, the 0xFFFFFFFF discontinuity sentinel;
  *   - the pace timer's REALISED rate (period = floor(tick / rate));
  *   - the conversion-time model (ratio * (sample_cycles + 12.5) / 36 MHz);
- *   - the VREF_MEASURED flag.
+ *   - the VREF_MEASURED flag;
+ *   - the ring-depth check stream begin applies (a power of two that fits).
  *
  * The hardware half (cursors, DMA registers, copy-out) runs against the
  * register mock in the adc_seq suite.
@@ -18,6 +19,7 @@
 #include <zephyr/ztest.h>
 
 #include "adc_stream2.h"
+#include "gd32_common.h" /* BRIDGE_ADC_STREAM_RING_SAMPLES */
 #include "protocol.h"
 
 ZTEST_SUITE(gd32_adc_stream2, NULL, NULL, NULL, NULL, NULL);
@@ -259,6 +261,47 @@ ZTEST(gd32_adc_stream2, test_ring_plan_no_watermark_and_limits)
 	/* a slow stream: the 5 ms floor is below 2W anyway */
 	ring_plan(1u, 16u, &ring, &granted);
 	zassert_equal(ring, 32u);
+}
+
+/* Ring indices wrap by `& (depth - 1)`, so stream begin accepts only a
+ * non-zero power of two that fits the 1024-entry ring array. */
+ZTEST(gd32_adc_stream2, test_ring_depth_valid_is_a_power_of_two_that_fits)
+{
+	for (uint32_t d = 1u; d <= BRIDGE_ADC_STREAM_RING_SAMPLES; d <<= 1)
+		zassert_true(adc_stream2_ring_depth_valid((uint16_t)d), "depth %u", (unsigned)d);
+
+	static const uint16_t bad[] = { 0u, 3u, 48u, 500u, 1000u, 1023u, 1025u, 2048u, 0xFFFFu };
+	for (size_t i = 0u; i < sizeof bad / sizeof bad[0]; ++i)
+		zassert_false(adc_stream2_ring_depth_valid(bad[i]), "depth %u", (unsigned)bad[i]);
+}
+
+/* Every depth the planner produces for a watermark the protocol accepts, at
+ * any rate BEGIN2 can be asked for, passes the begin check -- the check only
+ * ever refuses a direct HAL caller's out-of-protocol watermark. */
+ZTEST(gd32_adc_stream2, test_ring_plan_only_produces_valid_depths)
+{
+	static const uint16_t wms[]   = { 0u, 16u, 32u, 64u, 128u, 256u, 512u };
+	static const uint32_t rates[] = { 1u, 15u, 16u, 300u, 1000u, 6400u, 10000u, 50000u, 100000u };
+	for (size_t w = 0u; w < sizeof wms / sizeof wms[0]; ++w) {
+		for (size_t r = 0u; r < sizeof rates / sizeof rates[0]; ++r) {
+			uint16_t ring = 0u, granted = 0u;
+			ring_plan(rates[r], wms[w], &ring, &granted);
+			zassert_true(adc_stream2_ring_depth_valid(ring),
+			             "W=%u rate=%u depth=%u",
+			             (unsigned)wms[w],
+			             (unsigned)rates[r],
+			             (unsigned)ring);
+		}
+	}
+
+	/* Out-of-protocol watermarks plan depths the begin check refuses. */
+	uint16_t ring = 0u, granted = 0u;
+	ring_plan(1000u, 1000u, &ring, &granted);
+	zassert_equal(ring, 2048u, "beyond the ring array");
+	zassert_false(adc_stream2_ring_depth_valid(ring));
+	ring_plan(1000u, 20000u, &ring, &granted);
+	zassert_equal(ring, 0u, "65536 truncated to uint16");
+	zassert_false(adc_stream2_ring_depth_valid(ring));
 }
 
 /* Realised rate = tick_hz / period_ticks exactly. */

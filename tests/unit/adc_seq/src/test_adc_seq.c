@@ -2758,9 +2758,11 @@ ZTEST(gd32_adc_seq, test_read2_sentinel_resync_uses_total_written)
 }
 
 /* =====================================================================
- * Ring index wraparound.  These pin that each path wraps at the stream's
- * OWN depth (32 for a BEGIN2 W=16 stream, not the 1024-entry array) and
- * delivers samples in order across the wrap.
+ * Ring index wraparound.  Every ring index in adc_stream.c wraps with
+ * `& (depth - 1)` instead of `% depth`; these pin that each path wraps at
+ * the stream's OWN depth (32 for a BEGIN2 W=16 stream, not the 1024-entry
+ * array) and delivers samples in order across the wrap, and that BEGIN
+ * refuses a depth the mask cannot wrap.
  * ===================================================================== */
 
 ZTEST(gd32_adc_seq, test_legacy_read_wraps_the_1024_ring_in_order)
@@ -2912,6 +2914,36 @@ ZTEST(gd32_adc_seq, test_fac_pump_wraps_the_raw_ring_at_the_stream_depth)
 	zassert_equal(s->pump_raw_read, 36u);
 	zassert_equal(s->proc_write - proc_was, 6u);
 	zassert_equal(bridge_hw_adc_stream_end(0u), BRIDGE_HW_OK);
+}
+
+/* The mask is only the modulo for a power-of-two depth.  A direct HAL caller
+ * can ask for a watermark the protocol never forwards; the depth it plans
+ * (2048: beyond the ring array, or 65536 truncated to 0) is refused with
+ * RANGE before any hardware is touched. */
+ZTEST(gd32_adc_seq, test_begin2_refuses_a_ring_depth_the_mask_cannot_wrap)
+{
+	static const uint16_t bad_watermarks[] = { 1000u, 20000u };
+	for (size_t i = 0u; i < sizeof bad_watermarks / sizeof bad_watermarks[0]; ++i) {
+		adc_seq_reset();
+		fac_latch_release();
+		bridge_hw_adc_stream2_info_t info;
+		memset(&info, 0, sizeof info);
+		zassert_equal(
+		    bridge_hw_adc_stream_begin2(0u, BRIDGE_ADC_CH0, 1000u, bad_watermarks[i], &info),
+		    BRIDGE_HW_ERR_RANGE,
+		    "W=%u",
+		    (unsigned)bad_watermarks[i]);
+		zassert_false(adc_streams[0].in_use);
+		zassert_equal(adc_streams[0].ring_depth, 0u, "never stored");
+		zassert_equal(mock_seq_find_from("dma_init", MOCK_ANY_PERIPH, 0), -1, "no DMA touched");
+		zassert_equal(mock_seq_find_from("adc_enable", MOCK_ANY_PERIPH, 0), -1, "no ADC touched");
+	}
+	/* The largest protocol watermark still begins. */
+	adc_seq_reset();
+	fac_latch_release();
+	const bridge_hw_adc_stream2_info_t ok = begin2_ok(0u, 1000u, 512u);
+	zassert_equal(ok.ring_depth, 1024u);
+	bridge_hw_adc_stream_end(0u);
 }
 
 #ifdef BRIDGE_TIMING_STATS

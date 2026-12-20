@@ -94,6 +94,16 @@ bool adc_stream2_ring_plan(uint16_t  watermark,
                            uint16_t *ring_depth,
                            uint16_t *granted_watermark);
 
+/* True when `ring_depth` is a usable raw-ring length: a non-zero power of two
+ * no larger than BRIDGE_ADC_STREAM_RING_SAMPLES (the ring array).  Every raw-ring
+ * index in adc_stream.c wraps with `& (ring_depth - 1)`, which equals
+ * `% ring_depth` only for a power of two, so stream begin refuses any other
+ * depth (BRIDGE_HW_ERR_RANGE) before touching hardware.  adc_stream2_ring_plan()
+ * only produces valid depths for the watermarks the protocol accepts; a direct
+ * HAL caller with a larger watermark can get an oversize or uint16-truncated
+ * (zero) depth, which this rejects. */
+bool adc_stream2_ring_depth_valid(uint16_t ring_depth);
+
 /* The pace timer's tick and period for a requested rate: a 1 MHz tick for
  * rates >= 16 Hz and a 10 kHz tick below, period = floor(tick / rate).  The
  * REALISED rate is exactly tick_hz / period_ticks (300 Hz -> 3333 ticks =

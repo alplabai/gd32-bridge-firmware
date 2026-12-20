@@ -87,6 +87,12 @@ bool adc_stream2_ring_plan(uint16_t  watermark,
 	return true;
 }
 
+bool adc_stream2_ring_depth_valid(uint16_t ring_depth)
+{
+	if (ring_depth == 0u || ring_depth > BRIDGE_ADC_STREAM_RING_SAMPLES) return false;
+	return ((uint32_t)ring_depth & ((uint32_t)ring_depth - 1u)) == 0u;
+}
+
 void adc_stream2_pace(uint32_t rate_hz, uint32_t *tick_hz, uint32_t *period_ticks)
 {
 	const uint32_t tick = (rate_hz >= 16u) ? 1000000u : 10000u;
