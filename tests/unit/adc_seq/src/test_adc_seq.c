@@ -2757,4 +2757,200 @@ ZTEST(gd32_adc_seq, test_read2_sentinel_resync_uses_total_written)
 	bridge_hw_adc_stream_end(0u);
 }
 
+/* =====================================================================
+ * Ring index wraparound.  These pin that each path wraps at the stream's
+ * OWN depth (32 for a BEGIN2 W=16 stream, not the 1024-entry array) and
+ * delivers samples in order across the wrap.
+ * ===================================================================== */
+
+ZTEST(gd32_adc_seq, test_legacy_read_wraps_the_1024_ring_in_order)
+{
+	adc_seq_reset();
+	fac_latch_release();
+	zassert_equal(bridge_hw_adc_stream_begin(0u, BRIDGE_ADC_CH0, 1000u), BRIDGE_HW_OK);
+	adc_stream_state_t *s = &adc_streams[0];
+	s->ring[1022]         = 100u;
+	s->ring[1023]         = 200u;
+	s->ring[0]            = 300u;
+	s->ring[1]            = 400u;
+	s->read_idx           = 1022u;
+	s->total_read         = 1022u;
+	s->lap_count          = 1u;
+	mock_dma_set_remaining(DMA0, DMA_CH0, BRIDGE_ADC_STREAM_RING_SAMPLES - 2u); /* total 1026 */
+
+	uint8_t  got = 0u;
+	uint16_t mv[8];
+	zassert_equal(bridge_hw_adc_stream_read(0u, 8u, &got, mv), BRIDGE_HW_OK);
+	zassert_equal(got, 4u);
+	zassert_equal(mv[0], adc_code_to_mv(100u, s->full_scale));
+	zassert_equal(mv[1], adc_code_to_mv(200u, s->full_scale));
+	zassert_equal(mv[2], adc_code_to_mv(300u, s->full_scale), "slot 0 follows slot 1023");
+	zassert_equal(mv[3], adc_code_to_mv(400u, s->full_scale));
+	zassert_equal(s->read_idx, 2u);
+	zassert_equal(s->total_read, 1026u);
+	bridge_hw_adc_stream_end(0u);
+}
+
+ZTEST(gd32_adc_seq, test_read2_raw_wraps_at_the_stream_depth_not_the_array)
+{
+	adc_seq_reset();
+	fac_latch_release();
+	begin2_ok(0u, 1000u, 16u); /* depth 32, budget 24 */
+	adc_stream_state_t *s = &adc_streams[0];
+	for (uint16_t i = 0u; i < 32u; i++)
+		s->ring[i] = (uint16_t)(500u + i);
+	s->ring[32] = 4000u; /* past the stream's depth: must never be served */
+
+	uint32_t first, dropped;
+	uint8_t  got;
+	uint16_t codes[READ2_MAX];
+
+	/* No skip: 24 samples from index 20 run 20..31 then 0..11. */
+	s->read_idx   = 20u;
+	s->total_read = 20u;
+	s->read2_d    = 20u;
+	s->lap_count  = 1u;
+	mock_dma_set_remaining(DMA0, DMA_CH0, 32u - 12u); /* total 44, backlog 24 */
+	zassert_equal(read2_call(0u, 30u, &first, &dropped, &got, codes), BRIDGE_HW_OK);
+	zassert_equal(got, 24u);
+	zassert_equal(dropped, 0u);
+	zassert_equal(codes[0], 520u);
+	zassert_equal(codes[11], 531u);
+	zassert_equal(codes[12], 500u, "index 32 wraps to 0, not to ring[32]");
+	zassert_equal(codes[23], 511u);
+	zassert_equal(s->read_idx, 12u);
+	zassert_equal(s->total_read, 44u);
+
+	/* The overrun skip wraps too: backlog 32 skips 8, so delivery starts at
+	 * (20 + 8) & 31 = 28 and runs 28..31 then 0..19. */
+	s->read_idx   = 20u;
+	s->total_read = 20u;
+	s->read2_d    = 20u;
+	s->rd_pos     = (adc_dma_pos_t){ 0 };
+	s->lap_count  = 1u;
+	mock_dma_set_remaining(DMA0, DMA_CH0, 32u - 20u); /* total 52, backlog 32 */
+	zassert_equal(read2_call(0u, 30u, &first, &dropped, &got, codes), BRIDGE_HW_OK);
+	zassert_equal(dropped, 8u);
+	zassert_equal(got, 24u);
+	zassert_equal(codes[0], 528u);
+	zassert_equal(codes[3], 531u);
+	zassert_equal(codes[4], 500u);
+	zassert_equal(codes[23], 519u);
+	zassert_equal(s->read_idx, 20u);
+	zassert_equal(s->total_read, 52u);
+	bridge_hw_adc_stream_end(0u);
+}
+
+ZTEST(gd32_adc_seq, test_read2_processed_ring_wraps_at_1024)
+{
+	adc_seq_reset();
+	fac_latch_release();
+	begin2_ok(0u, 1000u, 16u);
+	adc_stream_state_t *s = &adc_streams[0];
+	s->dsp_bound          = true;
+	s->dsp_terminal       = 0u; /* FIR */
+	s->proc_ring[1022]    = 61u;
+	s->proc_ring[1023]    = 62u;
+	s->proc_ring[0]       = 63u;
+	s->proc_ring[1]       = 64u;
+	s->proc_read          = 1022u;
+	s->proc_write         = 1026u;
+
+	uint32_t first, dropped;
+	uint8_t  got;
+	uint16_t codes[READ2_MAX];
+	zassert_equal(read2_call(0u, 8u, &first, &dropped, &got, codes), BRIDGE_HW_OK);
+	zassert_equal(got, 4u);
+	zassert_equal(codes[0], 61u);
+	zassert_equal(codes[1], 62u);
+	zassert_equal(codes[2], 63u, "proc_ring slot 0 follows slot 1023");
+	zassert_equal(codes[3], 64u);
+	zassert_equal(s->proc_read, 1026u);
+	s->dsp_bound = false;
+	bridge_hw_adc_stream_end(0u);
+}
+
+ZTEST(gd32_adc_seq, test_fac_pump_wraps_the_raw_ring_at_the_stream_depth)
+{
+	adc_seq_reset();
+	fac_latch_release();
+	begin2_ok(0u, 1000u, 16u); /* depth 32 */
+	bind_test_fir_chain(0u);
+	adc_stream_state_t *s = &adc_streams[0];
+	for (uint16_t i = 0u; i < 32u; i++)
+		s->ring[i] = 2048u;
+	mock_dma_set_remaining(DMA0, DMA_CH0, 32u - 30u); /* 30 deposited */
+	bridge_hw_dsp_pump();
+	zassert_equal(s->pump_raw_read, 30u, "first pass drains the 30 deposited");
+
+	/* Six fresh samples across the wrap: ring[30], ring[31], ring[0..3].
+	 * code 2048 + k feeds the FAC x = k << 3 (12-bit: mid 2048, shift 3). */
+	s->ring[30]  = 2049u;
+	s->ring[31]  = 2050u;
+	s->ring[0]   = 2051u;
+	s->ring[1]   = 2052u;
+	s->ring[2]   = 2053u;
+	s->ring[3]   = 2054u;
+	s->ring[32]  = 4095u; /* past the stream's depth: must never be fed */
+	s->lap_count = 1u;
+	mock_dma_set_remaining(DMA0, DMA_CH0, 32u - 4u); /* total 36 */
+	const int      from     = mock_seq_n;
+	const uint32_t proc_was = s->proc_write;
+	bridge_hw_dsp_pump();
+
+	int at = from;
+	for (uint32_t k = 1u; k <= 6u; ++k) {
+		at = mock_seq_find_from("fac_fixed_data_write", MOCK_ANY_PERIPH, at);
+		zassert_true(at >= 0, "write %u reached the FAC", (unsigned)k);
+		zassert_equal(
+		    mock_seq[at].arg, (uint32_t)(uint16_t)(int16_t)(k << 3), "write %u", (unsigned)k);
+		at++;
+	}
+	zassert_equal(mock_seq_find_from("fac_fixed_data_write", MOCK_ANY_PERIPH, at),
+	              -1,
+	              "exactly six samples fed");
+	zassert_equal(s->pump_raw_read, 36u);
+	zassert_equal(s->proc_write - proc_was, 6u);
+	zassert_equal(bridge_hw_adc_stream_end(0u), BRIDGE_HW_OK);
+}
+
+#ifdef BRIDGE_TIMING_STATS
+/* The opt-in per-sample stats (built only by the adc_seq_timing target).  The
+ * host clock advances timing_stats_test_step per read and only these two
+ * hooks read it here, so each record is step / samples. */
+#include "timing_stats.h"
+extern uint32_t timing_stats_test_step;
+
+ZTEST(gd32_adc_seq, test_timing_stats_record_pump_and_read2_per_sample)
+{
+	timing_stats_init();
+	timing_stats_test_step = 800u;
+
+	arm_fac_pump_with_samples(ADC_DSP_PUMP_LOCK_BATCH); /* one full batch */
+	bridge_hw_dsp_pump();
+	zassert_equal(bridge_timing_stats.adc_pump_sample.count, 1u, "one batch, one record");
+	zassert_equal(bridge_timing_stats.adc_pump_sample.last, 800u / ADC_DSP_PUMP_LOCK_BATCH);
+	bridge_hw_dsp_pump(); /* nothing new: no record */
+	zassert_equal(bridge_timing_stats.adc_pump_sample.count, 1u);
+	bridge_hw_adc_stream_end(0u);
+
+	adc_seq_reset();
+	fac_latch_release();
+	begin2_ok(0u, 1000u, 16u);
+	mock_dma_set_remaining(DMA0, DMA_CH0, 32u - 4u);
+	uint32_t first, dropped;
+	uint8_t  got;
+	uint16_t codes[READ2_MAX];
+	zassert_equal(read2_call(0u, 8u, &first, &dropped, &got, codes), BRIDGE_HW_OK);
+	zassert_equal(got, 4u);
+	zassert_equal(bridge_timing_stats.adc_read2_sample.count, 1u);
+	zassert_equal(bridge_timing_stats.adc_read2_sample.last, 200u, "800 cycles / 4 samples");
+	zassert_equal(read2_call(0u, 8u, &first, &dropped, &got, codes), BRIDGE_HW_OK);
+	zassert_equal(got, 0u);
+	zassert_equal(bridge_timing_stats.adc_read2_sample.count, 1u, "empty read: no record");
+	bridge_hw_adc_stream_end(0u);
+	timing_stats_test_step = 0u;
+}
+#endif
+
 ZTEST_SUITE(gd32_adc_seq, NULL, NULL, NULL, NULL, NULL);

@@ -5,6 +5,7 @@
  * into transport_spi.c's decode path (built with -DBRIDGE_TIMING_STATS).
  */
 
+#include <stddef.h>
 #include <string.h>
 
 #include <zephyr/ztest.h>
@@ -86,11 +87,35 @@ ZTEST(timing_stats, test_spi_transaction_is_recorded)
 	zassert_equal(bridge_timing_stats.total.count, 1u);
 }
 
-ZTEST(timing_stats, test_layout_is_76_bytes)
+ZTEST(timing_stats, test_layout_is_108_bytes_and_layout_1_offsets_hold)
 {
 	timing_stats_init();
-	zassert_equal(sizeof(bridge_timing_stats_t), 76u);
+	zassert_equal(sizeof(bridge_timing_stats_t), 108u);
 	zassert_equal(bridge_timing_stats.magic, TIMING_STATS_MAGIC);
+	zassert_equal(bridge_timing_stats.layout, 2u);
+	/* docs/timing-stats.md offsets: layout 2 appends, layout-1 fields stay put. */
+	zassert_equal(offsetof(bridge_timing_stats_t, req_crc), 0x08u);
+	zassert_equal(offsetof(bridge_timing_stats_t, dispatch), 0x18u);
+	zassert_equal(offsetof(bridge_timing_stats_t, reply_stage), 0x28u);
+	zassert_equal(offsetof(bridge_timing_stats_t, total), 0x38u);
+	zassert_equal(offsetof(bridge_timing_stats_t, cmd_last), 0x48u);
+	zassert_equal(offsetof(bridge_timing_stats_t, adc_pump_sample), 0x4Cu);
+	zassert_equal(offsetof(bridge_timing_stats_t, adc_read2_sample), 0x5Cu);
+}
+
+ZTEST(timing_stats, test_per_sample_record_divides_and_skips_empty)
+{
+	timing_stat_t s = { 0 };
+	timing_stats_record_per_sample(&s, 100u, 100u + 3000u, 0u);
+	zassert_equal(s.count, 0u, "no samples: nothing recorded");
+	timing_stats_record_per_sample(&s, 100u, 100u + 3000u, 32u);
+	zassert_equal(s.count, 1u);
+	zassert_equal(s.last, 93u, "3000 / 32, truncated");
+	/* Wrap-safe across the 32-bit counter. */
+	timing_stats_record_per_sample(&s, 0xFFFFFF00u, 0x00000100u, 4u);
+	zassert_equal(s.last, 128u);
+	zassert_equal(s.min, 93u);
+	zassert_equal(s.max, 128u);
 }
 
 ZTEST_SUITE(timing_stats, NULL, NULL, NULL, NULL, NULL);

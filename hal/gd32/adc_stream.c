@@ -22,6 +22,7 @@
 #include "bridge_critical.h"
 #include "gd32_common.h"
 #include "protocol.h" /* the wire-side stream constants asserted below */
+#include "timing_stats.h"
 
 /* The protocol layer validates BEGIN2 against its own copies of these. */
 _Static_assert(BRIDGE_ADC_STREAM_RATE_MAX_HZ == GD32_BRIDGE_ADC_STREAM2_RATE_MAX_HZ,
@@ -815,6 +816,7 @@ int bridge_hw_adc_stream_read2(uint8_t   stream_id,
 		               false,
 		               &plan);
 		s->proc_read += plan.skip;
+		TS_ONLY(const uint32_t ts_copy0 = timing_stats_now();)
 		for (uint32_t i = 0u; i < plan.got; ++i) {
 			uint32_t code = s->proc_ring[s->proc_read % BRIDGE_ADC_STREAM_RING_SAMPLES];
 			if (code > s->full_scale) code = s->full_scale;
@@ -822,6 +824,8 @@ int bridge_hw_adc_stream_read2(uint8_t   stream_id,
 			codes_le[2u * i + 1u] = (uint8_t)((code >> 8) & 0xFFu);
 			s->proc_read++;
 		}
+		TS_ONLY(timing_stats_record_per_sample(
+		            &bridge_timing_stats.adc_read2_sample, ts_copy0, timing_stats_now(), plan.got);)
 	} else {
 		/* Raw DMA ring: the same exact total-written-vs-read accounting the
 		 * legacy read uses (gh#149 coalescing recovery included), now against
@@ -838,6 +842,7 @@ int bridge_hw_adc_stream_read2(uint8_t   stream_id,
 			s->read_idx   = (uint16_t)(total_written & (uint32_t)(s->ring_depth - 1u));
 			s->total_read = total_written;
 		} else {
+			TS_ONLY(const uint32_t ts_copy0 = timing_stats_now();)
 			uint32_t idx = ((uint32_t)s->read_idx + (plan.skip % s->ring_depth)) % s->ring_depth;
 			for (uint32_t i = 0u; i < plan.got; ++i) {
 				uint32_t code = s->ring[idx];
@@ -846,6 +851,9 @@ int bridge_hw_adc_stream_read2(uint8_t   stream_id,
 				codes_le[2u * i + 1u] = (uint8_t)((code >> 8) & 0xFFu);
 				idx                   = (idx + 1u) % s->ring_depth;
 			}
+			TS_ONLY(
+			    timing_stats_record_per_sample(
+			        &bridge_timing_stats.adc_read2_sample, ts_copy0, timing_stats_now(), plan.got);)
 			s->read_idx = (uint16_t)idx;
 			s->total_read += plan.skip + plan.got;
 		}
@@ -1530,6 +1538,7 @@ static void adc_dsp_pump_stream(uint8_t sid)
 		 * feeding when it is full, and never drain past its capacity.  Any
 		 * word left in Y stays queued in order and is drained by the next
 		 * batch; nothing is dropped or overflowed. */
+		TS_ONLY(const uint32_t ts_batch0 = timing_stats_now();)
 		for (; used < batch && n_out < ADC_DSP_PUMP_LOCK_BATCH; ++used) {
 			/* FAC input saturated: leave the sample in the ring for the
 			 * next tick instead of consuming it un-filtered (gh#18 A23). */
@@ -1579,6 +1588,10 @@ static void adc_dsp_pump_stream(uint8_t sid)
 				out[n_out++] = (uint16_t)c;
 			}
 		}
+		TS_ONLY(timing_stats_record_per_sample(&bridge_timing_stats.adc_pump_sample,
+		                                       ts_batch0,
+		                                       timing_stats_now(),
+		                                       (uint32_t)used);)
 
 		const uint32_t commit_state = bridge_irq_lock();
 		const bool     live = adc_dsp_owner_live_locked(&adc_dsp_fac_owner, transitional, s, false);

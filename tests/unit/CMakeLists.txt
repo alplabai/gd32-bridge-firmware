@@ -486,6 +486,32 @@ target_compile_options(test_adc_seq PRIVATE ${TEST_FLAGS})
 target_link_libraries(test_adc_seq PRIVATE ztest_shim m)
 add_test(NAME adc_seq COMMAND test_adc_seq)
 
+# --- adc_seq_timing: the same suite with -DBRIDGE_TIMING_STATS ---------------
+# The per-sample DSP pump and READ2 counters live in adc_stream.c behind
+# TS_ONLY().  Building the whole adc_seq suite again with the option on proves
+# the instrumented build behaves the same, and runs the one case
+# (#ifdef BRIDGE_TIMING_STATS) that checks the two counters record.
+add_executable(test_adc_seq_timing
+    adc_seq/src/test_adc_seq.c
+    adc_seq/mock/mock_gd32.c
+    ${FW}/hal/gd32/adc.c
+    ${FW}/hal/gd32/adc_stream.c
+    ${FW}/hal/gd32/adc_stream2.c
+    ${FW}/hal/gd32/vref.c
+    ${FW}/hal/gd32/adc_dsp_chain.c
+    ${FW}/src/timing_stats.c
+)
+target_include_directories(test_adc_seq_timing PRIVATE
+    ${FW}/hal
+    ${FW}/hal/gd32
+    ${FW}/src
+    ${CMAKE_CURRENT_SOURCE_DIR}/adc_seq/mock
+)
+target_compile_definitions(test_adc_seq_timing PRIVATE BRIDGE_TIMING_STATS=1)
+target_compile_options(test_adc_seq_timing PRIVATE ${TEST_FLAGS})
+target_link_libraries(test_adc_seq_timing PRIVATE ztest_shim m)
+add_test(NAME adc_seq_timing COMMAND test_adc_seq_timing)
+
 # --- adc_e2e: CMD_ADC_READ over SPI through the REAL transport + protocol + adc.c --
 #
 # adc_seq tests adc.c against hand-built callbacks; adc_burst_reply tests
