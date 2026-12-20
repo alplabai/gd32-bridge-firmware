@@ -46,8 +46,11 @@ or read that handled no samples records nothing.  The division truncates.  The
 pump runs at base level (`bridge_hw_tick()`), so an interrupt landing inside a
 batch inflates that entry: read `min` for the loop's own cost and `max` for the
 preempted worst case.  READ2 runs inside the SPI CS EXTI handler (priority 1),
-which the I2C (2), ADC lap (3) and SysTick (15) interrupts cannot preempt, and
-the ADC burst interrupt shares its priority, so it cannot preempt it either.  The bracket
+which the I2C (2), ADC lap (3) and SysTick (lowest) interrupts cannot
+preempt; the ADC burst interrupt shares priority 1, so it cannot either.  Only
+`RTC_WKUP` (pre-emption priority 0, enabled while a timed wake is armed,
+`hal/gd32/power.c`; its handler only clears two flags) and faults can land
+inside the bracket.  The bracket
 excludes the claim/commit critical sections and the backlog accounting around
 the loop, so it measures exactly the per-sample code.
 
@@ -99,8 +102,9 @@ frames.  Linux can still read the results over SWD.
 Same SPI framing as the table above: `SOF(A5) | CMD | PAYLOAD | CRC_lo CRC_hi`,
 CRC-16/CCITT-FALSE over SOF..PAYLOAD.  The reply is `A5 | STATUS | PAYLOAD |
 CRC` and is clocked out on the next CS assertion.  The frames were built with
-`spi_frame()` from `tests/gen_protocol_vectors.py`; `GET_VERSION` and
-`ADC_STREAM_END` match the table above.  None of these opcodes drives a rail,
+`spi_frame()` from `tests/gen_protocol_vectors.py`, which also reproduces the
+previous section's `GET_VERSION` (`A5 01 A5 EF`) and `ADC_STREAM_END` frames
+byte for byte.  None of these opcodes drives a rail,
 a reset line or a PWM, and none touches flash.
 
 | Purpose | Request frame (hex) | Reply |
@@ -116,6 +120,14 @@ a reset line or a PWM, and none touches flash.
 The grant applies only to the link it was negotiated on, so send
 `LINK_FEATURES` first, on the same SPI link.  Without the grant, BEGIN2 and
 READ2 are refused.
+
+The 6-byte `LINK_FEATURES` form **replaces** the link's whole feature word; it
+does not add to it.  The frame above (`want = 0x08` only) assumes the SPI link
+has no other client.  If the alp-sdk `gd32g553` driver is running on that link,
+it has already negotiated STATUS_SEQ, BIG_FRAME and/or BATCH, and this frame
+would drop them and break its session.  In that case, OR `0x08` into the
+`want` word and `max_payload` the driver already sends, and rebuild the frame
+with `spi_frame()`: the payload and the CRC both change.
 
 - **`adc_read2_sample`, raw ring:** send LINK_FEATURES, BEGIN2, then a loop of
   READ2.
