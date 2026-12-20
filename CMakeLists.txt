@@ -149,6 +149,13 @@ elseif(BRIDGE_HAL_BACKEND STREQUAL "gd32")
         hal/fmc_ota.c
         hal/gd32_libc_stubs.c
     )
+    # adc_stream.c only: -fno-math-errno lets the FFT magnitude's
+    # __builtin_sqrtf compile to an inline vsqrt.f32 instead of a call to
+    # newlib's sqrtf, which -Os keeps so that a negative argument could set
+    # errno.  Nothing in this firmware reads errno, and the argument is
+    # re*re + im*im, never negative.  The flag only drops the errno side
+    # effect: the result of every math call is unchanged.
+    set_source_files_properties(hal/gd32/adc_stream.c PROPERTIES COMPILE_OPTIONS -fno-math-errno)
     # -Wno-conversion override for hal/gd32/pwm.c (#109) deleted here: #82
     # lands the one-line cast in pwm_timer_index() that was the only site
     # -Wconversion flagged, so this source needs no override any more and
