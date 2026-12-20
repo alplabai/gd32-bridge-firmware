@@ -8,8 +8,12 @@ and of `CMD_ADC_STREAM_READ2`.  The results live in the RAM symbol
 `bridge_timing_stats`, read over SWD.
 
 Only transactions that pass the request CRC and reach `protocol_dispatch()` are
-recorded (drains, malformed and CRC-failing frames are not).  I2C transport
-timing is not instrumented (the ADC counters below record on either link).
+recorded (drains, malformed and CRC-failing frames are not).  I2C is not
+instrumented, and the ADC counters below are SPI-only too: the I2C link refuses
+`CMD_ADC_STREAM_BEGIN2`/`READ2` and the DSP-chain opcodes (`i2c_opcode_allowed()`
+in `src/protocol.c`), so `adc_read2_sample` is only written from the SPI CS EXTI
+path (a plain READ2 or one inside a `CMD_BATCH`), and `adc_pump_sample` only
+records for a chain bound over SPI.
 Reset the measurement by writing zeros over offsets `0x08..0x6B` only (100
 bytes; keep `magic`/`layout` so a later read still proves the struct is
 initialised).  `count == 0` means no sample; `timing_stats_init()` clears the
@@ -41,9 +45,9 @@ The two ADC stats record one entry per batch or read, not per sample; a batch
 or read that handled no samples records nothing.  The division truncates.  The
 pump runs at base level (`bridge_hw_tick()`), so an interrupt landing inside a
 batch inflates that entry: read `min` for the loop's own cost and `max` for the
-preempted worst case.  READ2 runs inside the transport interrupt (SPI CS EXTI at
-priority 1, I2C event at priority 2), so only a higher-priority interrupt can
-land inside its bracket (the SPI CS EXTI, when READ2 came over I2C).  The bracket
+preempted worst case.  READ2 runs inside the SPI CS EXTI handler (priority 1),
+which the I2C (2), ADC lap (3) and SysTick (15) interrupts cannot preempt, and
+the ADC burst interrupt shares its priority, so it cannot preempt it either.  The bracket
 excludes the claim/commit critical sections and the backlog accounting around
 the loop, so it measures exactly the per-sample code.
 
@@ -82,26 +86,44 @@ frames are short (4 to 11 B), so `req_crc` reflects a small request.  Do not use
 `OTA_WRITE_CHUNK` (0xF1) for this: it needs `OTA_BEGIN`, which erases the
 inactive (fallback) slot, and flash programming swallows CS edges.
 
-## Bench frames for the ADC counters (I2C, BRD_I2C address 0x70)
+## Bench frames for the ADC counters (SPI only)
 
-These drive `adc_read2_sample` and `adc_pump_sample` from the host over the I2C
-link (`<reg 0x00> CMD PAYLOAD CRC_lo CRC_hi`, reply `STATUS PAYLOAD CRC`; built
-with `i2c_write()` from `tests/gen_protocol_vectors.py`).  `<bus>` is the
-host's bus number for BRD_I2C.  None of these opcodes drive a rail, a reset
-line or a PWM, and none touch flash.
+Both ADC counters need an **SPI** host.  On I2C every opcode below answers
+`STATUS_NOSUPPORT` (`i2c_opcode_allowed()` in `src/protocol.c`, pinned by
+`test_v015_new_opcodes_are_denied_on_i2c`), and ADC_STREAM2 is never offered
+there.  On the E1M-X EVK, V2N Linux reaches the GD32 only over BRD_I2C
+(address `0x70`), so Linux cannot drive these counters.  The CM33 (the SPI
+master on the SoM), or another SPI host wired to the bridge, has to send the
+frames.  Linux can still read the results over SWD.
 
-| Purpose | Command | Read |
-|---------|---------|------|
-| `ADC_STREAM_BEGIN2` (0x3B): stream 0, channel 0, pace timer, 100000 Hz, W=512 | `i2ctransfer -f -y <bus> w16@0x70 0x00 0x3b 0x00 0x00 0x00 0x00 0xa0 0x86 0x01 0x00 0x00 0x02 0x00 0x00 0xda 0x70 r20` | status `0x00`, `ring_depth` 1024 at reply bytes 16..17 |
-| `ADC_STREAM_READ2` (0x3C): stream 0, 28 samples (I2C maximum) | `i2ctransfer -f -y <bus> w6@0x70 0x00 0x3c 0x00 0x1c 0xe5 0xaf r68` | status `0x00`, `got` at byte 9 |
-| `ADC_DSP_CHAIN_OPEN` (0x37) | `i2ctransfer -f -y <bus> w4@0x70 0x00 0x37 0x44 0xa7 r4` | status `0x00`, chain id at byte 1 (the two frames below assume 0) |
-| `ADC_DSP_STAGE_PUSH` (0x38): chain 0, stage 0, FIR, Q31, 1 tap = 0.5 | `i2ctransfer -f -y <bus> w19@0x70 0x00 0x38 0x00 0x00 0x00 0x00 0x00 0x08 0x00 0x01 0x01 0x00 0x00 0x00 0x00 0x00 0x40 0xac 0xe3 r3` | status `0x00` |
-| `ADC_DSP_CHAIN_BIND` (0x39): chain 0 to stream 0 | `i2ctransfer -f -y <bus> w6@0x70 0x00 0x39 0x00 0x00 0xa8 0x97 r3` | status `0x00` |
-| `ADC_STREAM_END` (0x35): stream 0 | `i2ctransfer -f -y <bus> w5@0x70 0x00 0x35 0x00 0x6f 0xe7 r3` | status `0x00` |
+Same SPI framing as the table above: `SOF(A5) | CMD | PAYLOAD | CRC_lo CRC_hi`,
+CRC-16/CCITT-FALSE over SOF..PAYLOAD.  The reply is `A5 | STATUS | PAYLOAD |
+CRC` and is clocked out on the next CS assertion.  The frames were built with
+`spi_frame()` from `tests/gen_protocol_vectors.py`; `GET_VERSION` and
+`ADC_STREAM_END` match the table above.  None of these opcodes drives a rail,
+a reset line or a PWM, and none touches flash.
 
-BEGIN2 then a loop of READ2 fills `adc_read2_sample` from the raw ring.  BEGIN2,
-OPEN, PUSH, BIND, then READ2 fills `adc_pump_sample` (the base-level pump runs on
-its own once a chain is bound) and `adc_read2_sample` from the processed ring;
-reset the stats between the two runs.  At 100 kHz an I2C poll cannot keep up,
-so READ2 reports skipped samples in `dropped`; that does not affect the
-per-sample figures, which divide by the samples actually copied.
+| Purpose | Request frame (hex) | Reply |
+|---------|---------------------|-------|
+| `LINK_FEATURES` (0x81), 6-byte form: want = ADC_STREAM2 (`0x00000008`), max_payload 65 | `A5 81 08 00 00 00 41 00 4E DF` | 14 B: status `0x00`, `granted` u32 LE at bytes 2..5 must have bit 3 (`0x08`) set |
+| `ADC_STREAM_BEGIN2` (0x3B): stream 0, channel 0, pace timer, 100000 Hz, W=512 | `A5 3B 00 00 00 00 A0 86 01 00 00 02 00 00 C9 BD` | 21 B: status `0x00`, `ring_depth` u16 LE at bytes 17..18 = 1024 |
+| `ADC_STREAM_READ2` (0x3C): stream 0, 28 samples (most a 65-byte payload holds) | `A5 3C 00 1C 8A B1` | up to 69 B: status `0x00`, `got` at byte 10 |
+| `ADC_DSP_CHAIN_OPEN` (0x37) | `A5 37 30 B9` | 5 B: status `0x00`, chain id at byte 2 (the two frames below assume 0) |
+| `ADC_DSP_STAGE_PUSH` (0x38): chain 0, stage 0, FIR, Q31, 1 tap = 0.5 | `A5 38 00 00 00 00 00 08 00 01 01 00 00 00 00 00 40 2A D1` | 4 B: status `0x00` |
+| `ADC_DSP_CHAIN_BIND` (0x39): chain 0 to stream 0 | `A5 39 00 00 C7 89` | 4 B: status `0x00` |
+| `ADC_STREAM_END` (0x35): stream 0 | `A5 35 00 90 60` | 4 B: status `0x00` |
+
+The grant applies only to the link it was negotiated on, so send
+`LINK_FEATURES` first, on the same SPI link.  Without the grant, BEGIN2 and
+READ2 are refused.
+
+- **`adc_read2_sample`, raw ring:** send LINK_FEATURES, BEGIN2, then a loop of
+  READ2.
+- **`adc_pump_sample`:** send LINK_FEATURES, BEGIN2, OPEN, PUSH, BIND, then the
+  READ2 loop.  The base-level pump runs by itself once a chain is bound, and
+  READ2 then also fills `adc_read2_sample` from the processed ring.
+
+Reset the stats between the two runs.  If the host polls slower than 100 kHz
+divided by 28 samples per read, READ2 skips the oldest samples and reports
+them in `dropped`.  The per-sample figures are not affected, because each one
+divides by the samples actually copied.

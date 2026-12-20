@@ -2916,6 +2916,55 @@ ZTEST(gd32_adc_seq, test_fac_pump_wraps_the_raw_ring_at_the_stream_depth)
 	zassert_equal(bridge_hw_adc_stream_end(0u), BRIDGE_HW_OK);
 }
 
+ZTEST(gd32_adc_seq, test_fft_pump_wraps_the_raw_ring_at_the_stream_depth)
+{
+	adc_seq_reset();
+	begin2_ok(0u, 1000u, 16u); /* depth 32 */
+	bind_test_fft_chain(0u);   /* 32-point frame */
+	adc_stream_state_t *s = &adc_streams[0];
+	for (uint16_t i = 0u; i < 32u; i++)
+		s->ring[i] = (uint16_t)(100u + i);
+	for (uint16_t i = 32u; i < 64u; i++)
+		s->ring[i] = 4000u; /* past the stream's depth: must never be fed */
+
+	/* The pump reads its input buffer back through a 32-bit address; this
+	 * only holds in the non-PIE link tests/unit/CMakeLists.txt asks for. */
+	zassert_true((uintptr_t)&mock_fft_real_addr <= 0xFFFFFFFFu, "image below 4 GiB");
+
+	/* First pass configures the FFT and, a full ring behind, resyncs to the
+	 * live total 52 (write index 20) with an empty window. */
+	s->lap_count = 1u;
+	mock_dma_set_remaining(DMA0, DMA_CH0, 32u - 20u);
+	bridge_hw_dsp_pump();
+	zassert_equal(s->pump_raw_read, 52u, "resynced to the live total");
+	zassert_true(mock_fft_real_addr != 0u, "fft_init saw the input buffer");
+
+	/* A 32-sample frame cannot arrive in one pass at depth 32 (a full ring
+	 * of backlog is a resync), so feed it in two halves.  Raw 52..67 is
+	 * ring[20..31] then ring[0..3]: the wrap.  Raw 68..83 is ring[4..19]. */
+	s->lap_count = 2u;
+	mock_dma_set_remaining(DMA0, DMA_CH0, 32u - 4u); /* total 68 */
+	bridge_hw_dsp_pump();
+	zassert_equal(s->pump_raw_read, 68u);
+	zassert_true(mock_seq_find_from("fft_calculation_start", MOCK_ANY_PERIPH, 0) < 0,
+	             "half a frame does not start the transform");
+
+	mock_fft_set_flag(SET);
+	mock_dma_set_remaining(DMA0, DMA_CH0, 32u - 20u); /* total 84 */
+	bridge_hw_dsp_pump();
+	zassert_equal(s->pump_raw_read, 84u);
+	zassert_true(mock_seq_find_from("fft_calculation_start", MOCK_ANY_PERIPH, 0) >= 0);
+	const float *real = (const float *)(uintptr_t)mock_fft_real_addr;
+	for (uint32_t k = 0u; k < 32u; ++k) {
+		/* The pump stores code / 4096.0f, exact for a 12-bit code, so
+		 * scaling back recovers the code exactly.  zassert_equal compares
+		 * as long long, so compare the integer code, not the float. */
+		const uint32_t code = (uint32_t)(real[k] * 4096.0f);
+		zassert_equal(code, 100u + ((20u + k) & 31u), "frame sample %u", (unsigned)k);
+	}
+	zassert_equal(bridge_hw_adc_stream_end(0u), BRIDGE_HW_OK);
+}
+
 /* The mask is only the modulo for a power-of-two depth.  A direct HAL caller
  * can ask for a watermark the protocol never forwards; the depth it plans
  * (2048: beyond the ring array, or 65536 truncated to 0) is refused with

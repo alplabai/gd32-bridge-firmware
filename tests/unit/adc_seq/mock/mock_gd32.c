@@ -64,6 +64,7 @@ void mock_seq_reset(void)
 	mock_fft_set_flag(RESET);
 	mock_fft_set_init_hook(0);
 	mock_fft_set_poll_hook(0);
+	mock_fft_real_addr = 0u;
 }
 
 /* --- gh#35 FAC capture surface ------------------------------------ */
@@ -597,10 +598,11 @@ void fft_struct_para_init(fft_parameter_struct *p)
 	memset(p, 0, sizeof *p);
 }
 static mock_dsp_init_hook_t mock_fft_init_hook;
+uint32_t                    mock_fft_real_addr;
 
 void fft_init(fft_parameter_struct *p)
 {
-	(void)p;
+	mock_fft_real_addr = p->real_addr;
 	if (mock_fft_init_hook != 0) {
 		mock_dsp_init_hook_t hook = mock_fft_init_hook;
 		mock_fft_init_hook        = 0;

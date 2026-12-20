@@ -515,6 +515,11 @@ void       mock_fft_set_init_hook(mock_dsp_init_hook_t hook);
 /* One-shot callback after fft_flag_get() snapshots the completion flag.
  * Models teardown during the pump's interruptible hardware wait. */
 void mock_fft_set_poll_hook(mock_hook_t hook);
+/* real_addr from the last fft_init(): the address of the pump's FFT input
+ * buffer, so a test can read what the pump fed the transform.  The vendor
+ * field is a uint32_t, so this is a usable pointer only in a non-PIE host
+ * build (test_adc_seq / test_adc_seq_timing link with -no-pie). */
+extern uint32_t mock_fft_real_addr;
 
 /* ---- CMSIS core intrinsics -------------------------------------------- *
  *

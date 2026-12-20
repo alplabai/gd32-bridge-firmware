@@ -512,6 +512,16 @@ target_compile_options(test_adc_seq_timing PRIVATE ${TEST_FLAGS})
 target_link_libraries(test_adc_seq_timing PRIVATE ztest_shim m)
 add_test(NAME adc_seq_timing COMMAND test_adc_seq_timing)
 
+# Both adc_seq builds link non-PIE.  adc_stream.c hands the FFT block its input
+# buffer as a uint32_t address (the vendor fft_parameter_struct field).  In a
+# non-PIE Linux host executable that address fits in 32 bits, so the mock's
+# mock_fft_real_addr is a usable pointer and the FFT pump wrap test can read
+# what the pump fed the transform.  The test asserts the image is below 4 GiB
+# before it dereferences the address.
+include(CheckPIESupported)
+check_pie_supported(LANGUAGES C)
+set_target_properties(test_adc_seq test_adc_seq_timing PROPERTIES POSITION_INDEPENDENT_CODE OFF)
+
 # --- fac_inline: hal/gd32/fac_inline.h against stand-in FAC registers --------
 # The adc_seq mock routes the pump's inline FAC helpers through its
 # vendor-named functions (it models the Y buffer), so the helpers' own bodies
