@@ -172,8 +172,10 @@ static void fault_halt(void)
 }
 
 /* Common tail for all five vectors.  `frame` is the hardware-pushed
- * exception frame (r0,r1,r2,r3,r12,lr,pc,xpsr -- this firmware builds
- * with -mfloat-abi=soft, so there is no lazy-FP state to account for);
+ * exception frame (r0,r1,r2,r3,r12,lr,pc,xpsr).  The firmware is built
+ * hard-float (#353): when CONTROL.FPCA is set the hardware extends the
+ * frame with s0-s15, FPSCR and a reserved word, but those sit ABOVE xpsr,
+ * so frame[0..7] keep the same offsets and only lr/pc are read here.
  * `fault_type` is the FAULT_TYPE_* tag the calling trampoline passed in
  * r1.  Reached only from the naked trampolines below, never called
  * directly -- not `static` so the trampolines' hand-written branch has a

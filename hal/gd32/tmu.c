@@ -235,7 +235,7 @@ int bridge_hw_tmu_compute(uint8_t   function,
      * milliseconds apart -- always computed.  A TMU_CS read-back
      * between the stores forces an AHB round-trip so the input latch
      * takes word 1 before word 2 arrives.  Raw IDATA stores also skip
-     * the bits->float->bits soft-float churn (the wire carries the
+     * the bits->float->bits round trip (the wire carries the
      * IEEE-754 pattern already). */
 	TMU_IDATA = a;
 	if (d->inputs == 2u) {

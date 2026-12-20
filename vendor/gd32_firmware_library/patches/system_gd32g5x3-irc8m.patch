@@ -12,6 +12,12 @@
 # held low by the DX-M1) never starts, so SystemInit() hangs forever waiting
 # for HXTALSTB and never reaches main().  This selects 216M-PLL-IRC8M instead
 # and enables HXTAL bypass in the (currently unused) HXTAL path.
+#
+# It also adds DSB+ISB after the stock CPACR CP10/CP11 write: the firmware is
+# built hard-float (#353), and the architecture only guarantees the FPU is
+# enabled for instructions after a context synchronisation event.  The wrapper
+# compiles this file with -mgeneral-regs-only, so no code in it, including
+# SystemInit() before the write, can use an FP register.
 --- a/system_gd32g5x3.c
 +++ b/system_gd32g5x3.c
 @@ -41,7 +41,7 @@
@@ -45,7 +51,16 @@
  #define PLLPSC              (2U - 1U)
  #define PLLN                (108U)
  #define PLLP                ((2U >> 1U) - 1U)
-@@ -984,6 +990,13 @@
+@@ -218,6 +224,8 @@
+   /* FPU settings */
+ #if (__FPU_PRESENT == 1) && (__FPU_USED == 1U)
+     SCB->CPACR |= ((3UL << 10*2)|(3UL << 11*2));  /* set CP10 and CP11 Full Access */
++    __DSB();
++    __ISB();  /* CPACR takes effect only after a context synchronisation (hard-float, #353) */
+ #endif
+     /* reset the RCU clock configuration to the default reset state */
+     /* Set IRC8MEN bit */
+@@ -984,6 +992,13 @@
      uint32_t stab_flag = 0U;
      __IO uint32_t reg_temp;
  

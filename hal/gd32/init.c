@@ -145,8 +145,9 @@
  *     toolchain/arm-none-eabi.cmake handles the rest).
  *   - the GigaDevice firmware-library tree fetched (tools/fetch_gd32_library.sh; see
  *     the note at the top of this file).
- *   - Cortex-M33 + Thumb + soft-float ABI (matches the GigaDevice
- *     library's compile flags).
+ *   - Cortex-M33 + Thumb + hard-float ABI (-mfpu=fpv5-sp-d16
+ *     -mfloat-abi=hard, #353; must match the GigaDevice library's compile
+ *     flags in vendor/gd32_firmware_library/CMakeLists.txt).
  *
  * Layout note (2026-06-05): this backend was split move-only into per-peripheral TUs under hal/gd32/ (fw v0.2.8 refactor); this file owns boot bring-up + board-level reads, shared tables/helpers are declared in gd32_common.h.
  */
@@ -226,35 +227,56 @@ void bridge_hw_init(void)
 {
 	/* --- Stack costing + MSPLIM limit (gh#146) -----------------------
 	 *
-	 * THE COSTING (measured, not asserted; v0.15 numbers): a full -Os
-	 * build of the gd32 backend with -fstack-usage (real vendor tree,
-	 * BRIDGE_OTA_PARTITIONED on) reports the worst single frame in the
-	 * firmware's own TUs at 360 bytes (adc_stream.c's adc_dsp_fac_config:
-	 * the FAC decode's int16 taps[] + float fv[] pair, #132's bounded
-	 * stack), then 208 (ota_boot_init, base level once), 192 (meta_commit),
-	 * 128 (i2c_slave_write_end, adc_stream_begin_common), 112 (ota_dispatch,
-	 * bridge_hw_dsp_pump, handle_adc_spectrum_read) and a band of 88-104
-	 * (protocol_dispatch_inner 88 -- entered TWICE under a BATCH --,
-	 * tmu_compute 104, adc_stream_read2 96).  The deepest chains:
+	 * THE COSTING (measured, not asserted; hard-float numbers, #353): a
+	 * full -Os build of the gd32 backend with -fstack-usage (real vendor
+	 * tree, BRIDGE_OTA_PARTITIONED on) reports the worst single frame in
+	 * the firmware's own TUs at 368 bytes (adc_stream.c's
+	 * adc_dsp_fac_config: the FAC decode's int16 taps[] + float fv[] pair,
+	 * #132's bounded stack), then 184 (meta_commit), 168 (ota_boot_init,
+	 * base level once), 152 (bridge_hw_dsp_pump: 112 soft-float, +40 for
+	 * the vpush {d8-d12} of its callee-saved FP registers), 136
+	 * (adc_stream_begin_common), 128 (i2c_slave_write_end), 112
+	 * (ota_dispatch) and a band of 88-104 (handle_adc_spectrum_read 104,
+	 * tmu_compute 104, adc_stream_read2 96, protocol_dispatch_inner 88 --
+	 * entered TWICE under a BATCH).
 	 *
-	 *   base-level pump (bridge_hw_dsp_pump -> adc_dsp_fac_config) .. ~500
-	 *   + DMA lap/watermark ISR (prio 3, attn event) ................. ~80
-	 *   + I2C EV (prio 2) -> dispatch -> OTA programming ............ ~650
-	 *   + CS-EXTI (prio 1) in-flight BUSY (dispatch refused) ........ ~140
-	 *   ---------------------------------------------------- approx 1.4 K
-	 *   + a fault / NMI frame on top (no FPU context: 32 B each) .. ~1.5 K
+	 * Exception frames: 32 B basic, 104 B extended (+s0-s15, FPSCR and a
+	 * reserved word) when the PREEMPTED context has CONTROL.FPCA set.
+	 * Thread mode keeps FPCA once bridge_hw_dsp_pump has run, so the first
+	 * ISR level always stacks 104 B; an ISR level is FP-active when
+	 * anything it can call uses VFP (I2C EV and CS-EXTI dispatch reach
+	 * bridge_hw_tmu_compute and adc_dsp_fac_config).  Lazy stacking
+	 * (FPCCR.LSPEN, reset default) defers the register WRITES, not the
+	 * space: the 104 B are reserved on entry either way.  The deepest
+	 * chain, one handler per NVIC preempt level (PRE2_SUB2, so prio 3 and
+	 * SysTick's 15 share a level), with the frame of each entry:
 	 *
-	 * Within the CS-EXTI chain itself: SPI OTA (EXTI 32 + cs_high 40 +
-	 * dispatch 40 + inner 88 + ota_dispatch 112 + meta_commit 192 + ...)
-	 * is ~548; BATCH -> READ2 / TMU (two inner frames + the sub handler) is
-	 * ~440; BEGIN2 (handler 64 + begin 16 + begin_common 128) ~410.
+	 *   base-level pump (main -> tick -> pump -> fac_config) ......... 576
+	 *   + prio 3 DMA lap / SPI DMA error (104 frame + 24) ............ 704
+	 *   + prio 2 I2C EV -> dispatch -> OTA programming (32 + 612) ... 1348
+	 *   + prio 1 CS-EXTI in-flight BUSY, dispatch refused (104 + 144) 1596
+	 *   + prio 0 RTC wakeup (32 + 8) ................................ 1636
+	 *   + a fault / NMI on top (32 + 88) ............................ 1756
 	 *
-	 * against __stack_size = 2K: roughly 70-75% of the region on the worst
-	 * legal nesting, which is margin, not slack -- #132's taps[] bound is
-	 * what keeps the 360 from growing.  Remeasure after any change to
-	 * adc_stream.c's decode or the dispatcher (cmake with
-	 * -DCMAKE_C_FLAGS="-fstack-usage -Os", then read the .su files; the
-	 * bootloader image is measured the same way against the SAME 2K).
+	 * The same walk on the soft-float build gave 1596 (every frame 32 B).
+	 * Counting EVERY frame as extended, an upper bound no real nesting
+	 * reaches, gives 1972.  Within the CS-EXTI chain itself: SPI OTA
+	 * (EXTI 24 + cs_high 48 + dispatch 40 + inner 88 + ota_dispatch 112 +
+	 * meta_commit 184 + ...) is ~540; it and the I2C EV dispatch are
+	 * mutually exclusive (#19), which is why prio 1 is costed BUSY.
+	 *
+	 * against __stack_size = 3K (raised from 2K for #353): 57% of the
+	 * region on the worst legal nesting, 64% on the all-extended bound;
+	 * soft-float on 2K was 78%.  Keep the worst chain at or under 75% --
+	 * that is margin, not slack, and #132's taps[] bound is what keeps the
+	 * 368 from growing.  Remeasure after any change to adc_stream.c's
+	 * decode, the dispatcher, an NVIC priority or any float code: cmake
+	 * with -DCMAKE_C_FLAGS="-fstack-usage -fcallgraph-info=su", then walk
+	 * the .ci call graph from each vector (protocol_dispatch_inner's
+	 * indirect call counts as every handle_* in protocol.c; libc/libgcc
+	 * leaves with no .su count as 32 B) and add the frames above.  The
+	 * bootloader executes no FP instruction, so its chain is unchanged and
+	 * it keeps its own 2K (toolchain/gd32g553_bootloader.ld).
 	 *
 	 * The limit is enforced, not just measured: MSPLIM (ARMv8-M,
 	 * ARMv8-M ARM B3.1) turns any excursion below _stack_limit into a

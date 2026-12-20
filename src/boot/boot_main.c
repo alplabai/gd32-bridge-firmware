@@ -139,6 +139,13 @@ static void jump_to_slot(uint32_t slot_base)
 	__disable_irq();
 	SCB->VTOR = slot_base; /* relocate the vector table to the slot */
 	__DSB();
+	/* Hard-float (#353): hand the app a reset-like CONTROL.  Writing 0
+	 * clears FPCA (privileged, MSP, no FP context active), so the app's
+	 * first exception stacks a basic frame as it would after a reset even
+	 * if this image ever executes an FP instruction.  It executes none
+	 * today, so FPCA is already 0 here; this keeps that true by
+	 * construction rather than by accident. */
+	__set_CONTROL(0u);
 	/* MSP write and the branch to the slot's reset vector MUST be one
 	 * atomic asm block, not two C statements (#14): CMSIS __set_MSP() is
 	 * a bare "msr msp" with no memory clobber, so nothing stops the

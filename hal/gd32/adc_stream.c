@@ -1256,10 +1256,10 @@ static bool adc_dsp_fac_config(const adc_stream_state_t *s)
 		 * is provably in range from THIS function alone, without the
 		 * reader (or a future editor of adc_dsp_chain.c) having to
 		 * carry the bound across a translation-unit boundary.  `taps`
-		 * lives on the single 2 KB stack used by the transport ISR's
-		 * protocol_dispatch().  Nested dispatch is refused by #19, but
-		 * there is still no MSPLIM or stack painting: an overflow here
-		 * is silent. */
+		 * lives on the single 3 KB MSP stack used by the transport ISR's
+		 * protocol_dispatch() (budget: bridge_hw_init() in init.c).
+		 * Nested dispatch is refused by #19; MSPLIM turns an overflow
+		 * into a recorded fault rather than silent corruption. */
 		if (nt == 0u || nt > BRIDGE_DSP_MAX_FIR_TAPS) return false;
 		if (st->total_size != (uint16_t)(BRIDGE_DSP_STAGE_HDR_BYTES + (uint16_t)nt * 4u))
 			return false;
@@ -1849,9 +1849,10 @@ static void adc_dsp_pump_fft(uint8_t sid)
 
 	while (avail-- > 0) {
 		/* Capture the raw code under the session lease, then perform the
-		 * soft-float conversion with interrupts enabled. The production
-		 * build lowers it to __aeabi_ui2f/__aeabi_fdiv calls, which are far
-		 * too long for the bridge's short PRIMASK sections. */
+		 * float conversion with interrupts enabled. The build is hard-float
+		 * since #353, so it is a few VFP instructions rather than the old
+		 * __aeabi_ui2f/__aeabi_fdiv calls, but it still stays out of the
+		 * bridge's short PRIMASK sections. */
 		uint32_t irq_state = bridge_irq_lock();
 		if (!adc_dsp_owner_live_locked(&adc_dsp_fft_owner, (int8_t)sid, s, true)) {
 			bridge_irq_unlock(irq_state);

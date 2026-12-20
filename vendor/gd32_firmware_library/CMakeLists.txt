@@ -71,11 +71,24 @@ target_include_directories(gd32_firmware_library PUBLIC
     ${_GD32_CMSIS}/GD/GD32G5x3/Include
     ${_GD32_STDPER}/Include)
 
+# Must match gd32_firmware_target() in the top-level CMakeLists.txt: hard- and
+# soft-float objects do not link together (#353).
 target_compile_options(gd32_firmware_library PRIVATE
     -mcpu=cortex-m33
     -mthumb
-    -mfloat-abi=soft
+    -mfpu=fpv5-sp-d16
+    -mfloat-abi=hard
     -ffunction-sections
     -fdata-sections
     -Wno-unused-parameter
     -Wno-misleading-indentation)
+
+# SystemInit() is the code that turns the FPU on (CPACR CP10/CP11), and it
+# runs from Reset_Handler before that.  -mgeneral-regs-only forbids the
+# compiler from using an FP register anywhere in this file (not even as a
+# spill slot), so no VFP instruction can execute before the enable by
+# construction rather than by codegen luck.  The ABI tag stays "VFP
+# registers", so it links with the rest of the hard-float image; nothing in
+# this file takes or returns a float.  tools/check_fpu_enable.py checks the
+# linked images.
+set_source_files_properties(${_GD32_SYSTEM_C} PROPERTIES COMPILE_OPTIONS -mgeneral-regs-only)
